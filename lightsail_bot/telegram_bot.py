@@ -761,7 +761,7 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Set today's shift override: /shift early|late|night|rest."""
+    """Set today's shift override: /shift early|late|rest."""
     if update.effective_chat:
         register_user(update.effective_chat.id)
     today_str = today_sg_str()
@@ -772,7 +772,7 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         push_time = get_push_time_str(current_shift, cfg)
         await update.message.reply_text(
             f"当前今日班次：{current_shift}（{SHIFT_LABELS[current_shift]}，推送时间 {push_time}）\n"
-            f"用法：/shift early|late|night|rest"
+            f"用法：/shift early|late|rest"
         )
         return
 
@@ -795,10 +795,34 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(
             f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}，目标时间 {new_time} 已超 4 小时窗口，今日不补发；可发 /today 随时打卡）。"
         )
+    elif reason == "cadence_paused":
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}）。当前推送处于暂停状态，发 /daily 可恢复，发 /today 可随时打卡。"
+        )
+    elif reason == "cadence_alternate_skip":
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}）。当前为隔天推（周一/三/五），今天不自动推送；发 /daily 可恢复每天。"
+        )
     else:
         await update.message.reply_text(
             f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}），今日将于 {new_time} 推送。"
         )
+
+
+async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Restore daily habit push cadence."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    habit_store.set_cadence_mode("daily", now=now_sg(), reduced_notice_pending=False)
+    await update.message.reply_text("✅ 已恢复每天按班次推送一次。发送 /today 可随时查看今日卡片。")
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pause automatic habit pushes (/today remains available)."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    habit_store.set_cadence_mode("paused", now=now_sg(), reduced_notice_pending=False)
+    await update.message.reply_text("⏸ 已暂停习惯自动推送。随时可发 /today 手动打卡，发 /daily 恢复推送。")
 
 
 async def habits_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1054,7 +1078,7 @@ async def morning_brief_job(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def shift_habit_push_job(context: ContextTypes.DEFAULT_TYPE):
-    """Checked every 15 minutes: sends at most one shift-aware daily card per day, plus one optional snooze."""
+    """Checked every 15 minutes: applies anti-ignore cadence rules and sends at most one daily card + optional snooze."""
     users = get_registered_users()
     if not users:
         return
@@ -1063,10 +1087,14 @@ async def shift_habit_push_job(context: ContextTypes.DEFAULT_TYPE):
     today_str = now.strftime("%Y-%m-%d")
     cfg = load_shift_config()
 
+    # Evaluate anti-ignore rules (4h ignore detection, 3-day downgrade, 7-day low-response auto-pause)
+    cadence = habit_store.evaluate_cadence(now=now)
+
     should_send, shift_type, reason = should_send_daily_push(habit_store, now=now, config=cfg)
     if should_send:
         mainline = load_mainline()
-        text = build_daily_card_text(shift_type, mainline)
+        include_notice = bool(cadence.get("reduced_notice_pending"))
+        text = build_daily_card_text(shift_type, mainline, reduced_notice=include_notice)
         markup = build_daily_card_markup()
         sent_any = False
         for chat_id in users:
@@ -1082,7 +1110,9 @@ async def shift_habit_push_job(context: ContextTypes.DEFAULT_TYPE):
                 logger.error(f"Failed to send daily habit push to {chat_id}: {e}")
         if sent_any:
             habit_store.record_push_sent(today_str, shift_type, now=now)
-            logger.info(f"Daily habit push sent for {today_str} (shift={shift_type}).")
+            if include_notice:
+                habit_store.clear_reduced_notice()
+            logger.info(f"Daily habit push sent for {today_str} (shift={shift_type}, mode={cadence['mode']}).")
         return
 
     if habit_store.is_snooze_due(today_str, now=now):
@@ -1284,6 +1314,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
 
     filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
     stats = habit_store.get_week_stats(now.date())
+    cadence = habit_store.evaluate_cadence(now=now)
 
     lines = [
         f"📊 本周复盘（{stats['iso_week']}）",
@@ -1291,6 +1322,10 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         f"• 本周已响应：{stats['days_responded']}/7 天",
         f"• 周报同步：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
     ]
+    if cadence["mode"] == "paused":
+        lines.append("• 推送状态：习惯推送已暂停（/today 仍可手动使用，发 /daily 恢复）")
+    elif cadence["mode"] == "alternate":
+        lines.append("• 推送节奏：当前为隔天推（周一/三/五），发 /daily 恢复每天，发 /pause 暂停")
 
     reply_markup = None
     try:
@@ -1342,6 +1377,8 @@ def main() -> None:
     application.add_handler(CommandHandler("today", today_command))
     application.add_handler(CommandHandler("shift", shift_command))
     application.add_handler(CommandHandler("week", week_command))
+    application.add_handler(CommandHandler("daily", daily_command))
+    application.add_handler(CommandHandler("pause", pause_command))
     application.add_handler(CommandHandler("habits", habits_command))
     application.add_handler(CommandHandler("brief", trigger_brief_command))
     application.add_handler(CommandHandler("audit", trigger_audit_command))

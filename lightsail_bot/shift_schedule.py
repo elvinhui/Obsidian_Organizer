@@ -8,23 +8,26 @@ import logging
 import os
 from typing import Any
 
-from habit_store import BOT_DIR, SG_TZ, HabitStore, now_sg
+from habit_store import ALTERNATE_WEEKDAYS, BOT_DIR, SG_TZ, HabitStore, now_sg
 
 logger = logging.getLogger(__name__)
 
-VALID_SHIFTS = ("early", "late", "night", "rest")
+VALID_SHIFTS = ("early", "late", "rest")
+
+# Backward compatibility for legacy configs/DB rows that still contain "night"
+SHIFT_ALIASES: dict[str, str] = {
+    "night": "late",
+}
 
 SHIFT_LABELS: dict[str, str] = {
     "early": "早班版",
     "late": "晚班版",
-    "night": "夜班版",
     "rest": "休息版",
 }
 
 DEFAULT_PUSH_TIME_BY_SHIFT: dict[str, str] = {
-    "early": "15:30",
-    "late": "10:00",
-    "night": "16:00",
+    "early": "06:30",
+    "late": "16:00",
     "rest": "10:00",
 }
 
@@ -33,8 +36,18 @@ DEFAULT_SCHEDULE_PATH = os.path.join(BOT_DIR, "shift_schedule.json")
 DEFAULT_MAINLINE_PATH = os.path.join(BOT_DIR, "mainline.json")
 
 
+def normalize_shift(shift_type: str | None) -> str | None:
+    """Normalize shift type, mapping legacy 'night' alias to 'late'."""
+    if not isinstance(shift_type, str):
+        return None
+    cleaned = shift_type.strip().lower()
+    if cleaned in VALID_SHIFTS:
+        return cleaned
+    return SHIFT_ALIASES.get(cleaned)
+
+
 def load_shift_config(path: str | None = None) -> dict[str, Any]:
-    """Load shift_schedule.json with safe fallback to defaults."""
+    """Load shift_schedule.json with safe fallback to defaults and 'night' -> 'late' compatibility."""
     target = path or DEFAULT_SCHEDULE_PATH
     config: dict[str, Any] = {
         "push_time_by_shift": dict(DEFAULT_PUSH_TIME_BY_SHIFT),
@@ -50,20 +63,24 @@ def load_shift_config(path: str | None = None) -> dict[str, Any]:
             times = raw.get("push_time_by_shift")
             if isinstance(times, dict):
                 merged_times = dict(DEFAULT_PUSH_TIME_BY_SHIFT)
+                # Apply legacy alias first so explicit 'late' wins if both exist
+                if "night" in times and isinstance(times["night"], str) and ":" in times["night"]:
+                    merged_times["late"] = times["night"].strip()
                 for k, v in times.items():
                     if k in VALID_SHIFTS and isinstance(v, str) and ":" in v:
                         merged_times[k] = v.strip()
                 config["push_time_by_shift"] = merged_times
-            default_shift = raw.get("default_shift")
-            if isinstance(default_shift, str) and default_shift.strip().lower() in VALID_SHIFTS:
-                config["default_shift"] = default_shift.strip().lower()
+            norm_default = normalize_shift(raw.get("default_shift"))
+            if norm_default:
+                config["default_shift"] = norm_default
             dates = raw.get("dates")
             if isinstance(dates, dict):
-                config["dates"] = {
-                    str(k).strip(): str(v).strip().lower()
-                    for k, v in dates.items()
-                    if str(v).strip().lower() in VALID_SHIFTS
-                }
+                parsed_dates: dict[str, str] = {}
+                for k, v in dates.items():
+                    norm_v = normalize_shift(v)
+                    if norm_v:
+                        parsed_dates[str(k).strip()] = norm_v
+                config["dates"] = parsed_dates
     except Exception as e:
         logger.warning(f"Failed to load shift schedule from {target}, using defaults: {e}")
     return config
@@ -95,24 +112,25 @@ def resolve_shift_for_date(
     config: dict[str, Any] | None = None,
 ) -> str:
     """Resolve shift for date_str. Priority: shift_overrides > dates config > default_shift."""
-    override = store.get_shift_override(date_str)
-    if override in VALID_SHIFTS:
+    override = normalize_shift(store.get_shift_override(date_str))
+    if override:
         return override
 
     cfg = config if config is not None else load_shift_config()
-    date_shift = (cfg.get("dates") or {}).get(date_str)
-    if date_shift in VALID_SHIFTS:
+    date_shift = normalize_shift((cfg.get("dates") or {}).get(date_str))
+    if date_shift:
         return date_shift
 
-    default_shift = cfg.get("default_shift", DEFAULT_SHIFT)
-    return default_shift if default_shift in VALID_SHIFTS else DEFAULT_SHIFT
+    default_shift = normalize_shift(cfg.get("default_shift", DEFAULT_SHIFT))
+    return default_shift or DEFAULT_SHIFT
 
 
 def get_push_time_str(shift_type: str, config: dict[str, Any] | None = None) -> str:
     """Get HH:MM push time for the given shift type."""
+    norm = normalize_shift(shift_type) or DEFAULT_SHIFT
     cfg = config if config is not None else load_shift_config()
     times = cfg.get("push_time_by_shift") or DEFAULT_PUSH_TIME_BY_SHIFT
-    return times.get(shift_type, DEFAULT_PUSH_TIME_BY_SHIFT.get(shift_type, "10:00"))
+    return times.get(norm, DEFAULT_PUSH_TIME_BY_SHIFT.get(norm, "10:00"))
 
 
 def parse_target_datetime(date_str: str, time_str: str) -> datetime.datetime:
@@ -131,6 +149,8 @@ def should_send_daily_push(
     """Determine whether the single daily push should fire right now.
 
     Returns (should_send, shift_type, reason):
+    - cadence_paused: auto-paused or user-paused via /pause
+    - cadence_alternate_skip: in alternate mode (Mon/Wed/Fri) and today is not a push day
     - already_pushed: push_log already has today's entry
     - before_target: current time < target push time
     - window_expired: current time > target push time + window_hours (skip whole day, no catch-up)
@@ -140,6 +160,12 @@ def should_send_daily_push(
     date_str = current.strftime("%Y-%m-%d")
     cfg = config if config is not None else load_shift_config()
     shift_type = resolve_shift_for_date(date_str, store, cfg)
+
+    cadence = store.get_cadence_state()
+    if cadence["mode"] == "paused":
+        return False, shift_type, "cadence_paused"
+    if cadence["mode"] == "alternate" and current.weekday() not in ALTERNATE_WEEKDAYS:
+        return False, shift_type, "cadence_alternate_skip"
 
     if store.has_pushed_today(date_str):
         return False, shift_type, "already_pushed"
@@ -159,9 +185,11 @@ def build_daily_card_text(
     shift_type: str,
     mainline: dict[str, str] | None = None,
     statuses: dict[str, str | None] | None = None,
+    reduced_notice: bool = False,
 ) -> str:
     """Build the v2 single daily habit card message (content-first, no task-name nagging)."""
-    label = SHIFT_LABELS.get(shift_type, SHIFT_LABELS[DEFAULT_SHIFT])
+    norm_shift = normalize_shift(shift_type) or DEFAULT_SHIFT
+    label = SHIFT_LABELS.get(norm_shift, SHIFT_LABELS[DEFAULT_SHIFT])
     if mainline and (mainline.get("title") or mainline.get("url")):
         parts = [p for p in (mainline.get("title", "").strip(), mainline.get("url", "").strip()) if p]
         mainline_line = f"1. 主线 5 分钟：{' '.join(parts)}"
@@ -186,5 +214,11 @@ def build_daily_card_text(
                 status_badges.append(f"{name} ⬜")
         lines.append("")
         lines.append("今日状态：" + " · ".join(status_badges))
+
+    if reduced_notice:
+        lines.append("")
+        lines.append(
+            "ℹ️ 最近连续 3 天未响应，已自动降为隔天推（周一/三/五）。发 /daily 可恢复每天，发 /pause 可暂停推送。"
+        )
 
     return "\n".join(lines)

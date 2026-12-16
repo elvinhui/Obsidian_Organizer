@@ -38,6 +38,8 @@ LEGACY_HABIT_MAP: dict[str, str] = {
 }
 
 VALID_STATUSES = ("done", "skipped")
+VALID_CADENCE_MODES = ("daily", "alternate", "paused")
+ALTERNATE_WEEKDAYS = (0, 2, 4)  # Monday, Wednesday, Friday
 
 
 def get_sg_tz() -> datetime.tzinfo:
@@ -113,7 +115,8 @@ class HabitStore:
                 CREATE TABLE IF NOT EXISTS push_log (
                     date       TEXT PRIMARY KEY,
                     shift_type TEXT NOT NULL,
-                    sent_at    TEXT NOT NULL
+                    sent_at    TEXT NOT NULL,
+                    ignored    INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS shift_overrides (
                     date       TEXT PRIMARY KEY,
@@ -124,8 +127,21 @@ class HabitStore:
                     due_at     TEXT NOT NULL,
                     sent       INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS push_cadence (
+                    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+                    mode                   TEXT NOT NULL DEFAULT 'daily',
+                    updated_at             TEXT NOT NULL,
+                    reduced_notice_pending INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+            # Safe migration for existing habit.db created before ignored column existed
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(push_log)").fetchall()
+            }
+            if "ignored" not in cols:
+                conn.execute("ALTER TABLE push_log ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
 
     def record_habit(
         self,
@@ -172,6 +188,10 @@ class HabitStore:
                     END
                 """,
                 (date_str, norm_id, status, source, created_at),
+            )
+            conn.execute(
+                "UPDATE push_log SET ignored = 0 WHERE date = ?",
+                (date_str,),
             )
             row = conn.execute(
                 "SELECT date, habit_id, status, source, created_at FROM habit_events WHERE date = ? AND habit_id = ?",
@@ -360,6 +380,147 @@ class HabitStore:
                 "UPDATE push_snoozes SET sent = 1 WHERE date = ?",
                 (date_str,),
             )
+
+    def get_cadence_state(self) -> dict[str, Any]:
+        """Return current push cadence state ({mode, updated_at, reduced_notice_pending})."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT mode, updated_at, reduced_notice_pending FROM push_cadence WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return {
+                "mode": "daily",
+                "updated_at": None,
+                "reduced_notice_pending": False,
+            }
+        return {
+            "mode": row["mode"],
+            "updated_at": row["updated_at"],
+            "reduced_notice_pending": bool(row["reduced_notice_pending"]),
+        }
+
+    def set_cadence_mode(
+        self,
+        mode: str,
+        now: datetime.datetime | None = None,
+        reduced_notice_pending: bool = False,
+    ) -> dict[str, Any]:
+        if mode not in VALID_CADENCE_MODES:
+            raise ValueError(f"Invalid cadence mode: {mode}")
+        ts = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO push_cadence (id, mode, updated_at, reduced_notice_pending)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    mode = excluded.mode,
+                    updated_at = excluded.updated_at,
+                    reduced_notice_pending = excluded.reduced_notice_pending
+                """,
+                (mode, ts, 1 if reduced_notice_pending else 0),
+            )
+        return self.get_cadence_state()
+
+    def clear_reduced_notice(self) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE push_cadence SET reduced_notice_pending = 0 WHERE id = 1")
+
+    def mark_ignored_pushes(
+        self,
+        now: datetime.datetime | None = None,
+        ignore_after_hours: int = 4,
+    ) -> list[str]:
+        """Mark pushes with no button response >= ignore_after_hours after sent_at as ignored."""
+        current = now.astimezone(SG_TZ) if now else now_sg()
+        newly_ignored: list[str] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT date, sent_at FROM push_log WHERE ignored = 0 ORDER BY date ASC"
+            ).fetchall()
+            for row in rows:
+                date_str = row["date"]
+                sent_at = datetime.datetime.fromisoformat(row["sent_at"])
+                if sent_at.tzinfo is None:
+                    sent_at = sent_at.replace(tzinfo=SG_TZ)
+                if current < sent_at + datetime.timedelta(hours=ignore_after_hours):
+                    continue
+                responded = conn.execute(
+                    "SELECT 1 FROM habit_events WHERE date = ? LIMIT 1",
+                    (date_str,),
+                ).fetchone()
+                if responded is None:
+                    conn.execute(
+                        "UPDATE push_log SET ignored = 1 WHERE date = ?",
+                        (date_str,),
+                    )
+                    newly_ignored.append(date_str)
+        return newly_ignored
+
+    def evaluate_cadence(
+        self,
+        now: datetime.datetime | None = None,
+        ignore_after_hours: int = 4,
+    ) -> dict[str, Any]:
+        """Apply v2 anti-ignore rules (1.7):
+        - Push with no response after 4h -> marked ignored.
+        - 3 consecutive ignored pushes in daily mode -> downgrade to 'alternate' (Mon/Wed/Fri)
+          and set reduced_notice_pending=True.
+        - In 'alternate' mode for >= 7 days with < 2 responded days in last 7 days -> auto 'paused'.
+        Iron rule: low response rate ONLY reduces frequency or pauses; never adds reminders.
+        """
+        current = now.astimezone(SG_TZ) if now else now_sg()
+        self.mark_ignored_pushes(now=current, ignore_after_hours=ignore_after_hours)
+        state = self.get_cadence_state()
+        mode = state["mode"]
+
+        if mode == "daily":
+            # Only consider pushes that have either been responded to or elapsed >= ignore_after_hours
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT date, sent_at, ignored FROM push_log ORDER BY date DESC LIMIT 10"
+                ).fetchall()
+                settled_ignored: list[int] = []
+                for row in rows:
+                    date_str = row["date"]
+                    if row["ignored"]:
+                        settled_ignored.append(1)
+                        continue
+                    responded = conn.execute(
+                        "SELECT 1 FROM habit_events WHERE date = ? LIMIT 1",
+                        (date_str,),
+                    ).fetchone()
+                    if responded is not None:
+                        settled_ignored.append(0)
+                    # Unsettled push (< 4h old and no response yet) is skipped
+                if len(settled_ignored) >= 3 and all(x == 1 for x in settled_ignored[:3]):
+                    return self.set_cadence_mode(
+                        "alternate", now=current, reduced_notice_pending=True
+                    )
+
+        elif mode == "alternate" and state["updated_at"]:
+            changed_at = datetime.datetime.fromisoformat(state["updated_at"])
+            if changed_at.tzinfo is None:
+                changed_at = changed_at.replace(tzinfo=SG_TZ)
+            if current >= changed_at + datetime.timedelta(days=7):
+                window_start = (current.date() - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
+                window_end = current.date().strftime("%Y-%m-%d")
+                with self._connect() as conn:
+                    row = conn.execute(
+                        """
+                        SELECT COUNT(DISTINCT date) AS cnt
+                        FROM habit_events
+                        WHERE date >= ? AND date <= ?
+                        """,
+                        (window_start, window_end),
+                    ).fetchone()
+                responded_days = row["cnt"] if row else 0
+                if responded_days < 2:
+                    return self.set_cadence_mode(
+                        "paused", now=current, reduced_notice_pending=False
+                    )
+
+        return state
 
     def render_weekly_markdown(self, ref_date: datetime.date | None = None) -> tuple[str, str]:
         """Render weekly habit summary report. Returns (filename, markdown_content)."""

@@ -132,3 +132,56 @@ def test_weekly_stats_and_markdown(tmp_path):
     assert "2026-12-14" in md
     assert "✅ done" in md
     assert "⏭ skipped" in md
+
+
+def test_anti_ignore_3_days_downgrades_to_alternate(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+
+    # 3 pushes with no response
+    store.record_push_sent("2026-12-14", "early", now=datetime.datetime(2026, 12, 14, 6, 30, tzinfo=SG_TZ))
+    store.record_push_sent("2026-12-15", "early", now=datetime.datetime(2026, 12, 15, 6, 30, tzinfo=SG_TZ))
+    store.record_push_sent("2026-12-16", "late", now=datetime.datetime(2026, 12, 16, 16, 0, tzinfo=SG_TZ))
+
+    # Only 3h59m after 3rd push -> not yet ignored, still daily
+    st = store.evaluate_cadence(now=datetime.datetime(2026, 12, 16, 19, 59, tzinfo=SG_TZ))
+    assert st["mode"] == "daily"
+
+    # At 4h after 3rd push -> 3 consecutive ignores -> alternate + reduced_notice_pending
+    st = store.evaluate_cadence(now=datetime.datetime(2026, 12, 16, 20, 0, tzinfo=SG_TZ))
+    assert st["mode"] == "alternate"
+    assert st["reduced_notice_pending"] is True
+
+    store.clear_reduced_notice()
+    assert store.get_cadence_state()["reduced_notice_pending"] is False
+
+
+def test_anti_ignore_alternate_low_response_auto_pauses(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    t0 = datetime.datetime(2026, 12, 16, 20, 0, tzinfo=SG_TZ)
+    store.set_cadence_mode("alternate", now=t0, reduced_notice_pending=False)
+
+    # Only 1 response in the next 7 days (< 2)
+    store.record_habit("2026-12-18", "mainline", "done")
+
+    # Day 6 -> still alternate
+    st = store.evaluate_cadence(now=t0 + datetime.timedelta(days=6))
+    assert st["mode"] == "alternate"
+
+    # Day 7 with < 2 responses -> auto paused
+    st = store.evaluate_cadence(now=t0 + datetime.timedelta(days=7))
+    assert st["mode"] == "paused"
+
+    # User runs /daily -> restored
+    st = store.set_cadence_mode("daily", now=t0 + datetime.timedelta(days=8))
+    assert st["mode"] == "daily"
+
+
+def test_anti_ignore_response_breaks_ignore_streak(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    store.record_push_sent("2026-12-14", "early", now=datetime.datetime(2026, 12, 14, 6, 30, tzinfo=SG_TZ))
+    store.record_push_sent("2026-12-15", "early", now=datetime.datetime(2026, 12, 15, 6, 30, tzinfo=SG_TZ))
+    store.skip_all("2026-12-15")  # Skip counts as responded!
+    store.record_push_sent("2026-12-16", "late", now=datetime.datetime(2026, 12, 16, 16, 0, tzinfo=SG_TZ))
+
+    st = store.evaluate_cadence(now=datetime.datetime(2026, 12, 16, 21, 0, tzinfo=SG_TZ))
+    assert st["mode"] == "daily"
