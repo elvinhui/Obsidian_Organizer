@@ -295,21 +295,44 @@ def _should_push_for_source(source: str) -> bool:
     return True
 
 
+def _is_auto_generated_card(file_path: str) -> bool:
+    """Detect system auto-generated cards (merged/RSS/auto-tagged) so watcher/poll won't spam them."""
+    base = os.path.basename(file_path)
+    if base.startswith("[已合并]") or "技能合并" in base:
+        return True
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(600)
+        if any(marker in head for marker in ("来源: auto", "来源: RSS", "#自动生成", "#技能合并")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def notify_new_card(
     file_path: str,
     card_data: dict[str, Any] | None = None,
     source: str = "inbox",
     store: PushedCardStore | None = None,
-    send_attachment: bool = True,
+    send_attachment: bool = False,
 ) -> bool:
-    """Push a newly created card directly to Telegram (summary + .md attachment).
+    """Push a newly created card directly to Telegram (1 summary message; .md sent on '看全文' click).
 
     Guaranteed never to raise exceptions into caller.
     Returns True if pushed, False if skipped/deduped/disabled/failed.
     """
     try:
-        if not _should_push_for_source(source):
-            logger.debug(f"Card push disabled for source={source}: {file_path}")
+        effective_source = source
+        if source in ("watcher", "poll") and _is_auto_generated_card(file_path):
+            effective_source = "auto"
+
+        card_store = store or PushedCardStore()
+        if not _should_push_for_source(effective_source):
+            # Still mark auto cards in pushed_cards so polling never re-scans them
+            if effective_source == "auto" and not card_store.is_pushed(file_path):
+                card_store.mark_pushed(file_path, "auto-skipped")
+            logger.debug(f"Card push disabled for source={effective_source}: {file_path}")
             return False
 
         token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -318,7 +341,6 @@ def notify_new_card(
             logger.info("Skipping card push: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured.")
             return False
 
-        card_store = store or PushedCardStore()
         if card_store.is_pushed(file_path):
             return False
 
@@ -368,7 +390,7 @@ def notify_cards_batch(
     cards: list[tuple[str, dict[str, Any] | None]],
     source: str = "inbox",
     store: PushedCardStore | None = None,
-    send_attachment: bool = True,
+    send_attachment: bool = False,
 ) -> dict[str, int]:
     """Push a batch of new cards with anti-flood capping: at most 3 single pushes + 1 merged list message."""
     result = {"single": 0, "merged": 0, "skipped": 0}
@@ -386,6 +408,11 @@ def notify_cards_batch(
         card_store = store or PushedCardStore()
         fresh: list[tuple[str, dict[str, Any] | None]] = []
         for fpath, cdata in cards:
+            if source in ("watcher", "poll") and _is_auto_generated_card(fpath) and not env_bool("PUSH_NEW_CARD_AUTO", False):
+                if not card_store.is_pushed(fpath):
+                    card_store.mark_pushed(fpath, "auto-skipped")
+                result["skipped"] += 1
+                continue
             if card_store.is_pushed(fpath):
                 result["skipped"] += 1
                 continue

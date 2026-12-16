@@ -45,10 +45,10 @@ def test_new_card_push_dedup_and_no_repush_on_edit(monkeypatch, tmp_path):
         "action_sop": "1. 列出焦虑点\n2. 划掉不可控项\n3. 立刻做最小可控动作",
     }
 
-    # First push succeeds with summary + .md attachment
+    # First push sends ONLY 1 summary message (no automatic .md attachment until user clicks '看全文')
     assert tn.notify_new_card(str(card_path), card_data=card_data, store=store) is True
     assert len(sent_msgs) == 1
-    assert len(sent_docs) == 1
+    assert len(sent_docs) == 0
     text, markup = sent_msgs[0]
     assert "🆕 新卡片 · 认知提升" in text
     assert "《控制二分法》" in text
