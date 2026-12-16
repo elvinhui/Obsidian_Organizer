@@ -1,3 +1,4 @@
+import hmac
 import os
 import re
 import sys
@@ -43,6 +44,7 @@ from shift_schedule import (
     resolve_shift_for_date,
     should_send_daily_push,
 )
+from screentime_store import CATEGORY_LABELS, ScreenTimeStore
 
 # Load environment variables
 load_dotenv()
@@ -97,8 +99,17 @@ else:
 DAILY_NOTES_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "日记")
 CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
 
-# Local SQLite store for v2 habit check-ins (no rclone on callback path)
+# Local SQLite stores for v2 habit check-ins and screen time (no rclone on hot paths)
 habit_store = HabitStore()
+screentime_store = ScreenTimeStore()
+
+
+def verify_screentime_api_key(provided_key: str | None) -> bool:
+    """Verify X-API-Key header against SCREENTIME_API_KEY env var (constant-time)."""
+    expected = (os.getenv("SCREENTIME_API_KEY") or "").strip()
+    if not expected or not provided_key:
+        return False
+    return hmac.compare_digest(expected, provided_key.strip())
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -200,35 +211,72 @@ def process_audit_and_notify(text: str):
         for chat_id in users:
             send_telegram_message(chat_id, f"❌ 注意力审计失败: {e}")
 
+def _check_and_alert_distraction_streak(date_str: str) -> None:
+    """Optional alert: only fires when distraction > SCREENTIME_DISTRACTION_LIMIT_MIN for 3 consecutive days."""
+    try:
+        limit = float((os.getenv("SCREENTIME_DISTRACTION_LIMIT_MIN") or "0").strip() or "0")
+        if limit <= 0:
+            return
+        ref = datetime.date.fromisoformat(date_str)
+        triggered, daily = screentime_store.check_distraction_streak(ref, limit_minutes=limit, streak_days=3)
+        if triggered:
+            detail = " / ".join(f"{d[5:]} {int(round(m))}m" for d, m in daily)
+            msg = f"⚠️ 分心类屏幕时间已连续 3 天超过 {int(limit)} 分钟（{detail}）。"
+            for chat_id in get_registered_users():
+                send_telegram_message(chat_id, msg)
+    except Exception as e:
+        logger.error(f"Distraction streak alert check failed: {e}")
+
+
 class UsageStatsHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Clean console output
         logger.info("%s - - [%s] %s" % (self.address_string(), self.log_date_time_string(), format%args))
 
+    def _send_json(self, status_code: int, payload: dict):
+        self.send_response(status_code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+
     def do_POST(self):
-        if self.path == "/usagestats":
+        # Require X-API-Key authentication on all telemetry endpoints
+        api_key = self.headers.get("X-API-Key")
+        if not verify_screentime_api_key(api_key):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+
+        if self.path == "/screentime":
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                post_data = self.rfile.read(content_length).decode('utf-8')
+                data = json.loads(post_data)
+                result = screentime_store.upsert_daily_usage(data)
+                self._send_json(200, {"status": "ok", **result})
+                threading.Thread(
+                    target=_check_and_alert_distraction_streak,
+                    args=(result["date"],),
+                    daemon=True,
+                ).start()
+            except ValueError as ve:
+                self._send_json(400, {"error": str(ve)})
+            except Exception as e:
+                logger.error(f"Error in /screentime handler: {e}")
+                self._send_json(500, {"error": "internal_error"})
+        elif self.path == "/usagestats":
+            # Legacy StayFree/MacroDroid endpoint (kept for compatibility, auth-protected)
             try:
                 content_length = int(self.headers.get('Content-Length', 0))
                 post_data = self.rfile.read(content_length).decode('utf-8')
                 data = json.loads(post_data)
                 text = data.get("text", "")
-                
-                # Send the response immediately to MacroDroid (no timeout)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "received"}).encode('utf-8'))
-                
-                # Process in a background thread to not block HTTP connection
+                self._send_json(200, {"status": "received"})
                 threading.Thread(target=process_audit_and_notify, args=(text,), daemon=True).start()
-                
             except Exception as e:
                 logger.error(f"Error in web server POST handler: {e}")
-                self.send_response(400)
-                self.end_headers()
+                self._send_json(400, {"error": "bad_request"})
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send_json(404, {"error": "not_found"})
 
 
 def get_rclone_remote():
@@ -1362,34 +1410,34 @@ async def screentime_audit_job(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Screentime audit job failed: {e}")
 
 async def trigger_audit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manually trigger the RescueTime screentime audit."""
-    await update.message.reply_text("⏱️ 正在通过 RescueTime API 拉取当前数据，请稍候...")
-    
-    if not RESCUETIME_API_KEY:
-        await update.message.reply_text("⚠️ 无法执行：RESCUETIME_API_KEY 环境变量未设置。")
-        return
-        
-    try:
-        from screentime_auditor import generate_and_save_rescuetime_audit
-        import asyncio
-        
-        report_md = await asyncio.to_thread(
-            generate_and_save_rescuetime_audit, 
-            RESCUETIME_API_KEY, 
-            GEMINI_API_KEY, 
-            OBSIDIAN_BASE_PATH
+    """Show yesterday's screen time summary from local screentime.db (v2.6)."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+
+    yesterday_str = (now_sg().date() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    summary = screentime_store.get_day_summary(yesterday_str)
+
+    if not summary["has_data"]:
+        await update.message.reply_text(
+            f"📱 昨日（{yesterday_str}）暂无屏幕时间上报记录。\n"
+            f"请在手机屏幕时间 App 点「立即上报昨日」测试，或等待每日中午自动上报。"
         )
-        
-        if report_md:
-            await update.message.reply_text(
-                f"📊 **手动触发：今日注意力审计报告已生成！**\n\n{report_md}",
-                parse_mode="Markdown"
-            )
-        else:
-            await update.message.reply_text("⚠️ 审计失败，可能未获取到数据（也许您今天还没用手机，或者 RescueTime 还没同步数据）。")
-    except Exception as e:
-        logger.error(f"Manual audit failed: {e}")
-        await update.message.reply_text(f"⚠️ 生成失败: {e}")
+        return
+
+    fmt = ScreenTimeStore.fmt_hm
+    by_cat = summary["by_category"]
+    lines = [
+        f"📱 昨日屏幕时间（{yesterday_str}）",
+        f"• 总时长：{fmt(summary['total_minutes'])} · 解锁 {summary['unlocks']} 次",
+        f"• 分心占比：{summary['distraction_pct']}%（🎯 {fmt(by_cat['core'])} / 🛡️ {fmt(by_cat['essential'])} / 📵 {fmt(by_cat['distraction'])} / 📦 {fmt(by_cat['other'])}）",
+        "",
+        "Top 5 App：",
+    ]
+    for i, app in enumerate(summary["top_apps"], 1):
+        label = CATEGORY_LABELS.get(app["category"], app["category"])
+        lines.append(f"{i}. {app['name']} — {fmt(app['minutes'])} [{label}]")
+
+    await update.message.reply_text("\n".join(lines))
 
 async def open_question_job(context: ContextTypes.DEFAULT_TYPE):
     logger.info("Running scheduled open question job...")
@@ -1457,13 +1505,60 @@ def sync_weekly_habit_report(ref_date: datetime.date | None = None) -> tuple[str
             os.remove(temp_path)
 
 
+def sync_weekly_screentime_report(ref_date: datetime.date | None = None) -> tuple[str, bool, dict]:
+    """Generate weekly screen time markdown (+ optional 2-sentence Gemini comment) and sync via rclone.
+
+    Target path: <OBSIDIAN_BASE_PATH>/03 资产库_Areas/个人审计/屏幕时间周报_YYYY-Www.md
+    """
+    summary = screentime_store.get_week_summary(ref_date)
+    ai_comment = ""
+    if summary["has_data"]:
+        try:
+            top_str = ", ".join(
+                f"{a['name']}({int(round(a['minutes']))}m)" for a in summary["top_apps"]
+            )
+            prompt = (
+                f"你是简洁克制的数字极简教练。根据本周屏幕时间数据用中文写不超过 2 句客观、可执行的点评：\n"
+                f"总时长 {ScreenTimeStore.fmt_hm(summary['total_minutes'])}，记录 {summary['active_days']} 天，"
+                f"日均 {ScreenTimeStore.fmt_hm(summary['avg_daily_minutes'])}，"
+                f"分心占比 {summary['distraction_pct']}%，Top App：{top_str}。"
+            )
+            resp = client.models.generate_content(model="gemini-3.5-flash", contents=prompt)
+            ai_comment = (resp.text or "").strip()
+        except Exception as e:
+            logger.warning(f"Optional weekly screentime Gemini comment skipped: {e}")
+
+    filename, md_content = screentime_store.render_weekly_markdown(ref_date, ai_comment=ai_comment)
+    if not summary["has_data"]:
+        return filename, False, summary
+
+    dest_path = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "个人审计", filename)
+    temp_path = os.path.join(tempfile.gettempdir(), f"weekly_st_{uuid4()}.md")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(md_content)
+        ok = rclone_write_new(temp_path, dest_path)
+        if ok:
+            logger.info(f"Weekly screentime report synced: {dest_path}")
+        else:
+            logger.error(f"Weekly screentime report sync failed: {dest_path}")
+        return filename, ok, summary
+    except Exception as e:
+        logger.error(f"Weekly screentime report sync error: {e}")
+        return filename, False, summary
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
-    """Sunday weekly summary: sync habit report via rclone + send 1 summary message with 1 open question."""
+    """Sunday weekly summary: sync habit + screentime reports via rclone + send 1 summary message with 1 open question."""
     logger.info("Running weekly habit summary job...")
     users = get_registered_users()
     now = now_sg()
 
     filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
+    st_filename, st_synced, st_summary = await asyncio.to_thread(sync_weekly_screentime_report, now.date())
     stats = habit_store.get_week_stats(now.date())
     cadence = habit_store.evaluate_cadence(now=now)
 
@@ -1471,8 +1566,15 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         f"📊 本周复盘（{stats['iso_week']}）",
         f"• 本周完成：{stats['days_any_done']}/7 天（主线 {stats['done_by_habit']['mainline']}/7 · 停顿 {stats['done_by_habit']['pause']}/7）",
         f"• 本周已响应：{stats['days_responded']}/7 天",
-        f"• 周报同步：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
+        f"• 习惯周报：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
     ]
+    if st_summary["has_data"]:
+        top_app = st_summary["top_apps"][0]["name"] if st_summary["top_apps"] else "—"
+        st_sync_tag = f"（已同步 {st_filename}）" if st_synced else "（周报待重试同步）"
+        lines.append(
+            f"• 屏幕时间：日均 {ScreenTimeStore.fmt_hm(st_summary['avg_daily_minutes'])} · "
+            f"分心 {st_summary['distraction_pct']}% · Top: {top_app}{st_sync_tag}"
+        )
     if cadence["mode"] == "paused":
         lines.append("• 推送状态：习惯推送已暂停（/today 仍可手动使用，发 /daily 恢复）")
     elif cadence["mode"] == "alternate":
@@ -1514,11 +1616,13 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
 
 def main() -> None:
     """Start the bot."""
-    # Start background HTTP server for mobile metrics (StayFree + MacroDroid)
+    # Start background HTTP server for mobile screen time agent (bind 127.0.0.1 by default behind HTTPS reverse proxy)
     def start_http_server():
+        host = os.getenv("SCREENTIME_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        port = int(os.getenv("SCREENTIME_HTTP_PORT", "8080"))
         try:
-            server = HTTPServer(('0.0.0.0', 8080), UsageStatsHandler)
-            logger.info("🚀 Background HTTP server listening on port 8080 for MacroDroid...")
+            server = HTTPServer((host, port), UsageStatsHandler)
+            logger.info(f"🚀 Screen time HTTP server listening on {host}:{port} (X-API-Key protected)...")
             server.serve_forever()
         except Exception as e:
             logger.error(f"Failed to start background HTTP server: {e}")
@@ -1591,11 +1695,8 @@ def main() -> None:
         else:
             logger.info("Skipped daily open_question_push (PUSH_OPEN_QUESTION_DAILY=false; /oq still available).")
 
-        if _env_flag("PUSH_SCREENTIME_DAILY", default=False):
-            screentime_time = datetime.time(hour=23, minute=50, tzinfo=SG_TZ)
-            application.job_queue.run_daily(screentime_audit_job, time=screentime_time, name="screentime_audit_push")
-        else:
-            logger.info("Skipped daily screentime_audit_push (PUSH_SCREENTIME_DAILY=false; /audit still available).")
+        # v2.6: RescueTime daily screentime_audit_job is retired; screen time is rolled up weekly in weekly_summary_job
+        logger.info("Retired daily RescueTime screentime_audit_push (v2.6 uses /screentime + weekly rollup; /audit reads screentime.db).")
         
     else:
         logger.warning("JobQueue is not initialized! Scheduled pushes will not work. Please install python-telegram-bot[job-queue] on the server.")

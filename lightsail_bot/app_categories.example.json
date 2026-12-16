@@ -1,0 +1,27 @@
+{
+  "core": [
+    "md.obsidian",
+    "com.termux",
+    "com.ichi2.anki",
+    "com.duolingo",
+    "com.amazon.kindle",
+    "com.tencent.weread"
+  ],
+  "essential": [
+    "com.tencent.mm",
+    "org.telegram.messenger",
+    "com.whatsapp",
+    "com.android.settings",
+    "com.google.android.apps.maps",
+    "com.eg.android.AlipayGphone"
+  ],
+  "distraction": [
+    "com.ss.android.ugc.aweme",
+    "com.zhiliaoapp.musically",
+    "com.xingin.xhs",
+    "tv.danmaku.bili",
+    "com.google.android.youtube",
+    "com.instagram.android",
+    "com.twitter.android"
+  ]
+}

@@ -16,6 +16,15 @@ lightsail_bot/registered_users.json
 lightsail_bot/shift_schedule.json
 lightsail_bot/mainline.json
 lightsail_bot/habit.db
+lightsail_bot/screentime.db
+lightsail_bot/app_categories.json
+screentime_agent/.gradle/
+screentime_agent/build/
+screentime_agent/app/build/
+screentime_agent/local.properties
+*.jks
+*.keystore
+*.apk
 .pytest_cache/
 __pycache__/
 scratch/
