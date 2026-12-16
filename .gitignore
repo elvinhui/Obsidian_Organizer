@@ -10,6 +10,12 @@ cookies.json
 !*.py
 *auth*.json
 *.db*
+*.db
+*.pem
+lightsail_bot/registered_users.json
+lightsail_bot/shift_schedule.json
+lightsail_bot/mainline.json
+lightsail_bot/habit.db
 .pytest_cache/
 __pycache__/
 scratch/
