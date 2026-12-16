@@ -577,3 +577,20 @@ Furthermore, the error notification sent to Telegram displays garbled mojibake t
 ### 🟩 Verified Solution
 1. Added `_normalize_env_path()` in `lightsail_bot/telegram_bot.py` to strip surrounding quotes and whitespace from both the full string and every path component (`p.strip().strip('"').strip("'").strip()`), so `.env` works identically with or without quotes.
 2. Added entry logging (`data` and `card_title`), detailed `rclone` failure warning logs, and a top-level `try/except` in `card_callback_handler` that logs the traceback via `logger.exception` and always sends a clear error message via `reply_text`.
+
+---
+
+## 29. Pytest Temp Cards Leaking to Live Telegram & `card:full:` Path Lookup Breakpoint
+
+### 🔴 Symptom
+1. Users received a Telegram push for a mock card (`《交易冷静期触发器》`) that did not exist anywhere in Google Drive or Obsidian Vault, causing the `📄 看全文` button to fail with "file not found".
+2. Immediately afterward, `poll_new_cards` treated the production `pushed_cards` table as already initialized (`count == 1`) instead of empty, bypassing first-deploy seeding and pushing historical vault cards.
+
+### 🔍 Root Cause
+1. `tests/test_feynman_juicer_if_then.py` called `render_and_save()`, which fired the async `notify_new_card_async()` thread using the live `.env` `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` and wrote the pytest temporary path (`.../Temp/pytest-.../交易冷静期触发器.md`) into the real `src/aura_memory/aura_memory.db` `pushed_cards` table.
+2. `notify_new_card()` did not verify that the card file was persisted/non-empty (or cloud-synced when configured) before pushing, and `pushed_cards` did not persist `card_id -> raw_path` so `card:full:` could only guess paths by title.
+
+### 🟩 Verified Solution
+1. **Persistence & Sync Gate (`verify_card_persisted`)**: `notify_new_card` and `notify_cards_batch` now verify the file exists and is non-empty on disk (and verify `rclone lsf` when `VERIFY_CARD_SYNC_BEFORE_PUSH=true` on `/mnt/gdrive/`) before sending, and only write `pushed_cards` after a successful push.
+2. **Test Isolation**: Suppressed `notify_new_card_async` under `PYTEST_CURRENT_TEST` and added an `autouse` fixture in `tests/conftest.py` setting `PUSH_NEW_CARD=false` by default; cleaned the 4 pytest temp rows from `src/aura_memory/aura_memory.db`.
+3. **Real Path Lookup (`card_id -> raw_path`)**: Added `card_id`, `title`, and `raw_path` columns to `pushed_cards`; `card_callback_handler` (`card:full:`) now looks up the recorded real path first and falls back to title-based path construction only when no recorded path is found.

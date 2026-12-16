@@ -1316,6 +1316,42 @@ def _extract_title_from_card_message(text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _lookup_pushed_card_path(card_id: str) -> str | None:
+    """Look up recorded real file_path for card_id from pushed_cards SQLite table."""
+    cid = (card_id or "").strip()
+    if not cid:
+        return None
+    import sqlite3
+
+    default_aura_db = os.path.abspath(
+        os.path.join(_BOT_DIR, "..", "src", "aura_memory", "aura_memory.db")
+    )
+    candidate_dbs = []
+    for env_key in ("PUSHED_CARDS_DB_PATH", "AURA_DB_PATH"):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            candidate_dbs.append(val)
+    candidate_dbs.append(default_aura_db)
+
+    for db_path in candidate_dbs:
+        if not os.path.isfile(db_path):
+            continue
+        try:
+            with sqlite3.connect(db_path, timeout=5.0) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT raw_path, file_path FROM pushed_cards WHERE card_id = ? LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                if row:
+                    found = (row["raw_path"] or row["file_path"] or "").strip()
+                    if found:
+                        return found
+        except Exception as e:
+            logger.debug(f"pushed_cards lookup skipped for {db_path}: {e}")
+    return None
+
+
 async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles clicks on pushed card inline buttons: card:read:, card:full:, card:quiz:."""
     query = update.callback_query
@@ -1338,42 +1374,63 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data.startswith("card:full:"):
             await query.answer("📄 正在获取全文...")
-            if not card_title:
-                logger.warning(f"card:full: empty card_title from message: {msg_text[:80]!r}")
+            card_id = data.split(":", 2)[2] if len(data.split(":", 2)) >= 3 else ""
+            recorded_path = _lookup_pushed_card_path(card_id)
+
+            candidate_paths: list[str] = []
+            if recorded_path:
+                candidate_paths.append(recorded_path)
+            if card_title:
+                fallback_path = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
+                if fallback_path not in candidate_paths:
+                    candidate_paths.append(fallback_path)
+
+            if not candidate_paths:
+                logger.warning(f"card:full: no recorded path and empty card_title (data={data!r})")
                 if query.message:
-                    await query.message.reply_text("⚠️ 无法识别卡片标题，无法获取全文。")
+                    await query.message.reply_text("⚠️ 无法识别卡片路径或标题，无法获取全文。")
                 return
-            local_path = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
-            if os.path.exists(local_path):
-                with open(local_path, "rb") as f:
-                    await query.message.reply_document(document=f, filename=f"{card_title}.md")
-                return
-            # Fallback via rclone cat when FUSE doesn't have it yet
-            remote = mount_path_to_remote(local_path)
-            logger.info(f"card:full: local missing ({local_path}), trying rclone cat {remote}")
-            proc = await asyncio.to_thread(
-                subprocess.run, ["rclone", "cat", remote], capture_output=True, timeout=20
-            )
-            if proc.returncode == 0 and proc.stdout:
-                temp_path = os.path.join(tempfile.gettempdir(), f"card_{uuid4()}.md")
-                try:
-                    with open(temp_path, "wb") as f:
-                        f.write(proc.stdout)
-                    with open(temp_path, "rb") as f:
-                        await query.message.reply_document(document=f, filename=f"{card_title}.md")
-                finally:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-            else:
+
+            # 1. Try local filesystem first (recorded path has priority over title fallback)
+            for cand in candidate_paths:
+                if os.path.isfile(cand):
+                    doc_name = os.path.basename(cand)
+                    logger.info(f"card:full: serving local file {cand}")
+                    with open(cand, "rb") as f:
+                        await query.message.reply_document(document=f, filename=doc_name)
+                    return
+
+            # 2. Fallback via rclone cat for each candidate path
+            last_err = ""
+            for cand in candidate_paths:
+                remote = mount_path_to_remote(cand)
+                logger.info(f"card:full: local missing ({cand}), trying rclone cat {remote}")
+                proc = await asyncio.to_thread(
+                    subprocess.run, ["rclone", "cat", remote], capture_output=True, timeout=20
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    doc_name = os.path.basename(cand)
+                    temp_path = os.path.join(tempfile.gettempdir(), f"card_{uuid4()}.md")
+                    try:
+                        with open(temp_path, "wb") as f:
+                            f.write(proc.stdout)
+                        with open(temp_path, "rb") as f:
+                            await query.message.reply_document(document=f, filename=doc_name)
+                    finally:
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    return
                 stderr_msg = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
+                last_err = stderr_msg or f"rc={proc.returncode}"
                 logger.warning(
-                    f"card:full: failed to fetch {card_title!r} (local={local_path}, remote={remote}, rc={proc.returncode}, stderr={stderr_msg!r})"
+                    f"card:full: rclone cat failed for {cand!r} (remote={remote}, rc={proc.returncode}, stderr={stderr_msg!r})"
                 )
-                await query.message.reply_text(
-                    f"⚠️ 未找到《{card_title}》全文文件（本地与云端均未读取到"
-                    + (f"：{stderr_msg}" if stderr_msg else "，可能仍在同步中")
-                    + "）。"
-                )
+
+            await query.message.reply_text(
+                f"⚠️ 未找到《{card_title or card_id}》全文文件（本地与云端均未读取到"
+                + (f"：{last_err}" if last_err else "，可能仍在同步中")
+                + "）。"
+            )
             return
 
         if data.startswith("card:quiz:"):

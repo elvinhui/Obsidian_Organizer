@@ -66,6 +66,7 @@ def test_first_deploy_seeds_existing_cards_and_poll_pushes_only_new(monkeypatch,
     tn.reset_rate_limiter()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("PUSH_NEW_CARD", "true")
 
     sent_msgs = []
     monkeypatch.setattr(tn, "_send_telegram_message", lambda *a, **kw: sent_msgs.append(a[2]) or True)
@@ -100,6 +101,7 @@ def test_batch_backlog_5_cards_rate_limited_to_3_single_plus_1_merged(monkeypatc
     tn.reset_rate_limiter()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("PUSH_NEW_CARD", "true")
 
     sent_msgs = []
     monkeypatch.setattr(tn, "_send_telegram_message", lambda *a, **kw: sent_msgs.append(a[2]) or True)
@@ -122,6 +124,7 @@ def test_push_failure_never_raises_and_auto_source_respects_flag(monkeypatch, tm
     tn.reset_rate_limiter()
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("PUSH_NEW_CARD", "true")
     monkeypatch.setenv("PUSH_NEW_CARD_AUTO", "false")
 
     store = tn.PushedCardStore(str(tmp_path / "pushed.db"))
@@ -188,3 +191,82 @@ def test_env_path_normalization_strips_quotes(monkeypatch):
     assert tb._normalize_env_path('"/mnt/gdrive/Obsidian/Knowledge Base"') == "/mnt/gdrive/Obsidian/Knowledge Base"
     assert tb._normalize_env_path("'/mnt/gdrive/Obsidian/Knowledge Base'") == "/mnt/gdrive/Obsidian/Knowledge Base"
     assert tb._normalize_env_path("/mnt/gdrive/Obsidian / Knowledge Base ") == "/mnt/gdrive/Obsidian/Knowledge Base"
+
+
+def test_missing_file_is_not_pushed_or_recorded(monkeypatch, tmp_path):
+    tn.reset_rate_limiter()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("PUSH_NEW_CARD", "true")
+
+    sent = []
+    monkeypatch.setattr(tn, "_send_telegram_message", lambda *a, **kw: sent.append(a) or True)
+
+    store = tn.PushedCardStore(str(tmp_path / "pushed.db"))
+    missing_path = str(tmp_path / "不存在的卡片.md")
+
+    assert tn.notify_new_card(missing_path, store=store) is False
+    assert len(sent) == 0
+    assert store.count() == 0
+
+
+def test_card_full_callback_uses_recorded_path_first(monkeypatch, tmp_path):
+    import asyncio
+
+    tn.reset_rate_limiter()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    monkeypatch.setenv("PUSH_NEW_CARD", "true")
+
+    # Card lives in a nested subdir with a filename different from the display title
+    nested_dir = tmp_path / "05 技能库" / "交易心理"
+    nested_dir.mkdir(parents=True)
+    real_file = nested_dir / "custom_filename_trigger.md"
+    real_file.write_text("# 交易冷静期触发器\n正文内容", encoding="utf-8")
+
+    db_path = str(tmp_path / "pushed.db")
+    store = tn.PushedCardStore(db_path)
+    monkeypatch.setattr(tn, "_send_telegram_message", lambda *a, **kw: True)
+    assert tn.notify_new_card(
+        str(real_file),
+        card_data={"title": "交易冷静期触发器", "category": "财商", "core_concepts": "冷静 10 分钟"},
+        store=store,
+    ) is True
+
+    cid = tn.compute_card_id(str(real_file))
+    assert store.lookup_path_by_card_id(cid) == os.path.abspath(str(real_file))
+
+    # Point telegram_bot to this DB and verify card:full:<cid> serves the recorded real_file
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+    import telegram_bot as tb
+
+    sent_docs = []
+
+    class FakeMessage:
+        text = "🆕 新卡片 · 财商\n《交易冷静期触发器》\n💡 冷静 10 分钟"
+
+        async def reply_document(self, document, filename):
+            sent_docs.append((filename, document.read().decode("utf-8")))
+
+        async def reply_text(self, text, **kwargs):
+            raise AssertionError(f"Unexpected fallback reply_text: {text}")
+
+    class FakeQuery:
+        data = f"card:full:{cid}"
+        message = FakeMessage()
+
+        async def answer(self, text=""):
+            pass
+
+    class FakeUpdate:
+        callback_query = FakeQuery()
+
+    class FakeContext:
+        bot_data = {}
+        user_data = {}
+
+    asyncio.run(tb.card_callback_handler(FakeUpdate(), FakeContext()))
+    assert len(sent_docs) == 1
+    assert sent_docs[0][0] == "custom_filename_trigger.md"
+    assert "正文内容" in sent_docs[0][1]
