@@ -948,7 +948,7 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if not context.args or context.args[0].strip().lower() not in VALID_SHIFTS:
         current_shift = resolve_shift_for_date(today_str, habit_store, cfg)
-        push_time = get_push_time_str(current_shift, cfg)
+        push_time = get_push_time_str(current_shift, cfg, store=habit_store)
         await update.message.reply_text(
             f"当前今日班次：{current_shift}（{SHIFT_LABELS[current_shift]}，推送时间 {push_time}）\n"
             f"用法：/shift early|late|rest"
@@ -957,7 +957,7 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     new_shift = context.args[0].strip().lower()
     habit_store.set_shift_override(today_str, new_shift)
-    new_time = get_push_time_str(new_shift, cfg)
+    new_time = get_push_time_str(new_shift, cfg, store=habit_store)
 
     if habit_store.has_pushed_today(today_str):
         await update.message.reply_text(
@@ -1914,23 +1914,80 @@ def sync_weekly_screentime_report(ref_date: datetime.date | None = None) -> tupl
             os.remove(temp_path)
 
 
+@require_authorized
+async def weekly_feedback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle one-click weekly feedback buttons (wf:<iso_week>:<reason>); adjust by rule, no follow-up."""
+    query = update.callback_query
+    data = query.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await query.answer("无效反馈")
+        return
+    _, iso_week, reason = parts
+    cfg = load_shift_config()
+    try:
+        res = habit_store.apply_weekly_feedback(
+            iso_week=iso_week,
+            reason=reason,
+            base_times=cfg["push_time_by_shift"],
+            now=now_sg(),
+        )
+    except ValueError:
+        await query.answer("未知原因")
+        return
+
+    if reason == "bad_time":
+        s_label = SHIFT_LABELS.get(res.get("shift_type", ""), res.get("shift_type", ""))
+        msg = f"✅ 已记录「时间不对」，{s_label}推送时间已微调至 {res['new_time']}。"
+    elif reason == "useless_content":
+        msg = "✅ 已记录「内容没用」，已降为隔天推（发 /mainline 可随时换主线）。"
+    elif reason == "too_tired":
+        msg = "✅ 已记录「太累」，已降为隔天推，先好好休息。"
+    else:
+        msg = "✅ 已记录「忘了」，保持当前节奏，不增加提醒。"
+
+    await query.answer(msg, show_alert=False)
+    if query.message:
+        await query.message.reply_text(msg)
+
+
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
-    """Sunday weekly summary: sync habit + screentime reports via rclone + send 1 summary message with 1 open question."""
+    """Sunday weekly summary: sync habit + screentime reports, auto-tune shift times (>=14d), show response stats + 1-click feedback."""
     logger.info("Running weekly habit summary job...")
     users = get_registered_users()
     now = now_sg()
 
+    cfg = load_shift_config()
+    # Anti-ignore v2: after >=14 days, auto-tune each shift push time within base ±1h
+    habit_store.compute_and_apply_shift_time_tuning(cfg["push_time_by_shift"], now=now)
+    unannounced_adj = habit_store.get_unannounced_time_adjustments()
+
     filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
     st_filename, st_synced, st_summary = await asyncio.to_thread(sync_weekly_screentime_report, now.date())
     stats = habit_store.get_week_stats(now.date())
+    resp_stats = habit_store.get_weekly_response_stats(now.date())
     cadence = habit_store.evaluate_cadence(now=now)
+
+    shift_short = {"early": "早班", "late": "晚班", "rest": "休息"}
+    shift_parts = []
+    for st_key in ("early", "late", "rest"):
+        if st_key in resp_stats["by_shift"]:
+            info = resp_stats["by_shift"][st_key]
+            shift_parts.append(f"{shift_short[st_key]} {info['responded']}/{info['pushed']}")
+    shift_breakdown = f"（{' · '.join(shift_parts)}）" if shift_parts else ""
 
     lines = [
         f"📊 本周复盘（{stats['iso_week']}）",
         f"• 本周完成：{stats['days_any_done']}/7 天（主线 {stats['done_by_habit']['mainline']}/7 · 停顿 {stats['done_by_habit']['pause']}/7）",
-        f"• 本周已响应：{stats['days_responded']}/7 天",
+        f"• 本周响应率：{resp_stats['response_rate_pct']}%（{resp_stats['responded_days']}/{resp_stats['pushed_days']}）{shift_breakdown}",
         f"• 习惯周报：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
     ]
+    if unannounced_adj:
+        adj_strs = [
+            f"{shift_short.get(a['shift_type'], a['shift_type'])} {a['base_time']}→{a['adjusted_time']}"
+            for a in unannounced_adj
+        ]
+        lines.append(f"• 推送时间已按近 14 天响应习惯微调：{' · '.join(adj_strs)}")
     if st_summary["has_data"]:
         top_app = st_summary["top_apps"][0]["name"] if st_summary["top_apps"] else "—"
         st_sync_tag = f"（已同步 {st_filename}）" if st_synced else "（周报待重试同步）"
@@ -1947,9 +2004,16 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     ml_title = (ml.get("title") if ml else "") or "未设置"
     lines.append(f"• 当前主线：{ml_title}")
 
+    iso_week = stats["iso_week"]
     mainline_buttons_row = [
         InlineKeyboardButton("✅ 主线没变", callback_data="mainline:keep"),
         InlineKeyboardButton("✏️ 更新主线", callback_data="mainline:edit"),
+    ]
+    feedback_buttons_row = [
+        InlineKeyboardButton("⏰ 时间不对", callback_data=f"wf:{iso_week}:bad_time"),
+        InlineKeyboardButton("📄 内容没用", callback_data=f"wf:{iso_week}:useless_content"),
+        InlineKeyboardButton("😮‍💨 太累", callback_data=f"wf:{iso_week}:too_tired"),
+        InlineKeyboardButton("🫠 忘了", callback_data=f"wf:{iso_week}:forgot"),
     ]
 
     button_rows = []
@@ -1979,8 +2043,10 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         message_text = "\n".join(lines)
 
     button_rows.append(mainline_buttons_row)
+    button_rows.append(feedback_buttons_row)
     reply_markup = InlineKeyboardMarkup(button_rows)
 
+    sent_any = False
     for chat_id in users:
         try:
             await context.bot.send_message(
@@ -1989,8 +2055,12 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=reply_markup,
                 parse_mode=parse_mode,
             )
+            sent_any = True
         except Exception as e:
             logger.error(f"Failed to send weekly summary to {chat_id}: {e}")
+
+    if sent_any and unannounced_adj:
+        habit_store.mark_time_adjustments_announced()
 
 
 async def oq_index_refresh_job(context: ContextTypes.DEFAULT_TYPE):
@@ -2062,6 +2132,7 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^(answer_oq|oq:)"))
     application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
     application.add_handler(CallbackQueryHandler(mainline_callback_handler, pattern="^mainline:"))
+    application.add_handler(CallbackQueryHandler(weekly_feedback_handler, pattern="^wf:"))
 
     # Scheduled Pushes (Asia/Singapore, UTC+8)
     if application.job_queue:

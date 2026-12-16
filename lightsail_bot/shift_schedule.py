@@ -187,9 +187,17 @@ def resolve_shift_for_date(
     return default_shift or DEFAULT_SHIFT
 
 
-def get_push_time_str(shift_type: str, config: dict[str, Any] | None = None) -> str:
-    """Get HH:MM push time for the given shift type."""
+def get_push_time_str(
+    shift_type: str,
+    config: dict[str, Any] | None = None,
+    store: HabitStore | None = None,
+) -> str:
+    """Get HH:MM push time for the given shift type (applying any auto-tuned adjustment in habit.db)."""
     norm = normalize_shift(shift_type) or DEFAULT_SHIFT
+    if store is not None:
+        adj = store.get_shift_time_adjustments().get(norm)
+        if adj and adj.get("adjusted_time"):
+            return adj["adjusted_time"]
     cfg = config if config is not None else load_shift_config()
     times = cfg.get("push_time_by_shift") or DEFAULT_PUSH_TIME_BY_SHIFT
     return times.get(norm, DEFAULT_PUSH_TIME_BY_SHIFT.get(norm, "10:00"))
@@ -232,7 +240,7 @@ def should_send_daily_push(
     if store.has_pushed_today(date_str):
         return False, shift_type, "already_pushed"
 
-    time_str = get_push_time_str(shift_type, cfg)
+    time_str = get_push_time_str(shift_type, cfg, store=store)
     target_dt = parse_target_datetime(date_str, time_str)
     if current < target_dt:
         return False, shift_type, "before_target"

@@ -41,6 +41,18 @@ LEGACY_HABIT_MAP: dict[str, str] = {
 VALID_STATUSES = ("done", "skipped")
 VALID_CADENCE_MODES = ("daily", "alternate", "paused")
 ALTERNATE_WEEKDAYS = (0, 2, 4)  # Monday, Wednesday, Friday
+VALID_FEEDBACK_REASONS = ("bad_time", "useless_content", "too_tired", "forgot")
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    h, m = map(int, hhmm.strip().split(":"))
+    return h * 60 + m
+
+
+def _minutes_to_hhmm(total_min: int) -> str:
+    clamped = max(0, min(23 * 60 + 59, int(round(total_min))))
+    h, m = divmod(clamped, 60)
+    return f"{h:02d}:{m:02d}"
 
 
 def get_sg_tz() -> datetime.tzinfo:
@@ -114,10 +126,12 @@ class HabitStore:
                     PRIMARY KEY (date, habit_id)
                 );
                 CREATE TABLE IF NOT EXISTS push_log (
-                    date       TEXT PRIMARY KEY,
-                    shift_type TEXT NOT NULL,
-                    sent_at    TEXT NOT NULL,
-                    ignored    INTEGER NOT NULL DEFAULT 0
+                    date            TEXT PRIMARY KEY,
+                    shift_type      TEXT NOT NULL,
+                    sent_at         TEXT NOT NULL,
+                    ignored         INTEGER NOT NULL DEFAULT 0,
+                    responded_at    TEXT,
+                    response_action TEXT
                 );
                 CREATE TABLE IF NOT EXISTS shift_overrides (
                     date       TEXT PRIMARY KEY,
@@ -134,6 +148,20 @@ class HabitStore:
                     updated_at             TEXT NOT NULL,
                     reduced_notice_pending INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS shift_time_adjustments (
+                    shift_type          TEXT PRIMARY KEY,
+                    adjusted_time       TEXT NOT NULL,
+                    base_time           TEXT NOT NULL,
+                    reason              TEXT NOT NULL DEFAULT '',
+                    updated_at          TEXT NOT NULL,
+                    announced_in_weekly INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS weekly_feedback (
+                    iso_week   TEXT PRIMARY KEY,
+                    reason     TEXT NOT NULL,
+                    action     TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS card_reads (
                     card_title TEXT PRIMARY KEY,
                     read_at    TEXT NOT NULL
@@ -148,13 +176,17 @@ class HabitStore:
                 );
                 """
             )
-            # Safe migration for existing habit.db created before ignored column existed
+            # Safe migration for existing habit.db
             cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(push_log)").fetchall()
             }
             if "ignored" not in cols:
                 conn.execute("ALTER TABLE push_log ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
+            if "responded_at" not in cols:
+                conn.execute("ALTER TABLE push_log ADD COLUMN responded_at TEXT")
+            if "response_action" not in cols:
+                conn.execute("ALTER TABLE push_log ADD COLUMN response_action TEXT")
 
     def record_habit(
         self,
@@ -203,8 +235,14 @@ class HabitStore:
                 (date_str, norm_id, status, source, created_at),
             )
             conn.execute(
-                "UPDATE push_log SET ignored = 0 WHERE date = ?",
-                (date_str,),
+                """
+                UPDATE push_log
+                SET ignored = 0,
+                    responded_at = COALESCE(responded_at, ?),
+                    response_action = COALESCE(response_action, ?)
+                WHERE date = ?
+                """,
+                (created_at, status, date_str),
             )
             row = conn.execute(
                 "SELECT date, habit_id, status, source, created_at FROM habit_events WHERE date = ? AND habit_id = ?",
@@ -363,6 +401,17 @@ class HabitStore:
                 VALUES (?, ?, 0)
                 """,
                 (date_str, due_at.isoformat()),
+            )
+            # Snooze counts as a push response (anti-ignore v2)
+            conn.execute(
+                """
+                UPDATE push_log
+                SET ignored = 0,
+                    responded_at = COALESCE(responded_at, ?),
+                    response_action = COALESCE(response_action, 'snooze')
+                WHERE date = ?
+                """,
+                (base.isoformat(), date_str),
             )
         if cur.rowcount == 0:
             return None
@@ -584,7 +633,7 @@ class HabitStore:
         newly_ignored: list[str] = []
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT date, sent_at FROM push_log WHERE ignored = 0 ORDER BY date ASC"
+                "SELECT date, sent_at, responded_at FROM push_log WHERE ignored = 0 ORDER BY date ASC"
             ).fetchall()
             for row in rows:
                 date_str = row["date"]
@@ -592,6 +641,8 @@ class HabitStore:
                 if sent_at.tzinfo is None:
                     sent_at = sent_at.replace(tzinfo=SG_TZ)
                 if current < sent_at + datetime.timedelta(hours=ignore_after_hours):
+                    continue
+                if row["responded_at"]:
                     continue
                 responded = conn.execute(
                     "SELECT 1 FROM habit_events WHERE date = ? LIMIT 1",
@@ -706,3 +757,299 @@ class HabitStore:
             )
         lines.append("")
         return filename, "\n".join(lines)
+
+    # -----------------------------------------------------------------------
+    # Anti-ignore v2: shift time auto-tuning (>=14d, ±1h), response stats, weekly feedback
+    # -----------------------------------------------------------------------
+    def get_shift_time_adjustments(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                FROM shift_time_adjustments
+                """
+            ).fetchall()
+        return {r["shift_type"]: dict(r) for r in rows}
+
+    def set_shift_time_adjustment(
+        self,
+        shift_type: str,
+        adjusted_time: str,
+        base_time: str,
+        reason: str = "",
+        now: datetime.datetime | None = None,
+        announced_in_weekly: bool = False,
+    ) -> dict[str, Any]:
+        """Persist a shift push-time adjustment clamped strictly within base_time ± 60 min."""
+        base_min = _hhmm_to_minutes(base_time)
+        req_min = _hhmm_to_minutes(adjusted_time)
+        clamped_min = max(base_min - 60, min(base_min + 60, req_min))
+        final_hhmm = _minutes_to_hhmm(clamped_min)
+        ts = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shift_time_adjustments (
+                    shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shift_type) DO UPDATE SET
+                    adjusted_time = excluded.adjusted_time,
+                    base_time = excluded.base_time,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at,
+                    announced_in_weekly = excluded.announced_in_weekly
+                """,
+                (shift_type, final_hhmm, base_time, reason, ts, 1 if announced_in_weekly else 0),
+            )
+        return self.get_shift_time_adjustments()[shift_type]
+
+    def get_unannounced_time_adjustments(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT shift_type, adjusted_time, base_time, reason, updated_at
+                FROM shift_time_adjustments
+                WHERE announced_in_weekly = 0
+                ORDER BY shift_type ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_time_adjustments_announced(self) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE shift_time_adjustments SET announced_in_weekly = 1")
+
+    def compute_and_apply_shift_time_tuning(
+        self,
+        base_times: dict[str, str],
+        now: datetime.datetime | None = None,
+        min_days: int = 14,
+        min_samples_per_shift: int = 3,
+    ) -> list[dict[str, Any]]:
+        """After >= 14 days of push history, tune each shift's push time within base ± 1h
+        toward the fastest-response time slot. Returns list of newly changed adjustments.
+        """
+        current = now.astimezone(SG_TZ) if now else now_sg()
+        with self._connect() as conn:
+            first_row = conn.execute("SELECT MIN(date) AS first_date FROM push_log").fetchone()
+            if not first_row or not first_row["first_date"]:
+                return []
+            first_date = datetime.date.fromisoformat(first_row["first_date"])
+            if (current.date() - first_date).days < min_days:
+                return []
+
+            rows = conn.execute(
+                """
+                SELECT shift_type, sent_at, responded_at
+                FROM push_log
+                WHERE responded_at IS NOT NULL
+                """
+            ).fetchall()
+
+        samples_by_shift: dict[str, list[tuple[int, float]]] = {}
+        for r in rows:
+            st = r["shift_type"]
+            if st == "night":
+                st = "late"
+            if st not in base_times:
+                continue
+            try:
+                sent_dt = datetime.datetime.fromisoformat(r["sent_at"])
+                resp_dt = datetime.datetime.fromisoformat(r["responded_at"])
+                if sent_dt.tzinfo is None:
+                    sent_dt = sent_dt.replace(tzinfo=SG_TZ)
+                if resp_dt.tzinfo is None:
+                    resp_dt = resp_dt.replace(tzinfo=SG_TZ)
+                delay_min = (resp_dt - sent_dt).total_seconds() / 60.0
+                if delay_min < 0 or delay_min > 240:
+                    continue
+                resp_tod = resp_dt.hour * 60 + resp_dt.minute
+                samples_by_shift.setdefault(st, []).append((resp_tod, delay_min))
+            except Exception:
+                continue
+
+        existing = self.get_shift_time_adjustments()
+        changed: list[dict[str, Any]] = []
+
+        for st, samples in samples_by_shift.items():
+            if len(samples) < min_samples_per_shift:
+                continue
+            # Bucket responses into 15-min slots; pick the slot with lowest average response delay
+            buckets: dict[int, list[float]] = {}
+            for resp_tod, delay_min in samples:
+                slot = int(round(resp_tod / 15.0)) * 15
+                buckets.setdefault(slot, []).append(delay_min)
+
+            best_slot = min(
+                buckets.keys(),
+                key=lambda s: (sum(buckets[s]) / len(buckets[s]), -len(buckets[s])),
+            )
+            base_str = base_times[st]
+            base_min = _hhmm_to_minutes(base_str)
+            clamped_min = max(base_min - 60, min(base_min + 60, best_slot))
+            # Snap to 15-min increment
+            snapped_min = int(round(clamped_min / 15.0)) * 15
+            snapped_min = max(base_min - 60, min(base_min + 60, snapped_min))
+            new_hhmm = _minutes_to_hhmm(snapped_min)
+
+            prev_hhmm = existing[st]["adjusted_time"] if st in existing else base_str
+            if new_hhmm != prev_hhmm:
+                adj = self.set_shift_time_adjustment(
+                    shift_type=st,
+                    adjusted_time=new_hhmm,
+                    base_time=base_str,
+                    reason="auto_14d_fastest_slot",
+                    now=current,
+                    announced_in_weekly=False,
+                )
+                changed.append(adj)
+
+        return changed
+
+    def get_weekly_response_stats(self, ref_date: datetime.date | None = None) -> dict[str, Any]:
+        """Return weekly response rate and per-shift breakdown for weekly summary."""
+        target = ref_date or now_sg().date()
+        week_dates = self.get_week_dates(target)
+        start_str = week_dates[0].strftime("%Y-%m-%d")
+        end_str = week_dates[-1].strftime("%Y-%m-%d")
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT date, shift_type, sent_at, responded_at, response_action
+                FROM push_log
+                WHERE date >= ? AND date <= ?
+                ORDER BY date ASC
+                """,
+                (start_str, end_str),
+            ).fetchall()
+            ev_dates = {
+                r["date"]
+                for r in conn.execute(
+                    "SELECT DISTINCT date FROM habit_events WHERE date >= ? AND date <= ?",
+                    (start_str, end_str),
+                ).fetchall()
+            }
+
+        by_shift: dict[str, dict[str, Any]] = {}
+        pushed_total = 0
+        responded_total = 0
+
+        for r in rows:
+            st = "late" if r["shift_type"] == "night" else r["shift_type"]
+            entry = by_shift.setdefault(st, {"pushed": 0, "responded": 0, "delays": []})
+            entry["pushed"] += 1
+            pushed_total += 1
+            is_resp = bool(r["responded_at"]) or (r["date"] in ev_dates)
+            if is_resp:
+                entry["responded"] += 1
+                responded_total += 1
+                if r["responded_at"]:
+                    try:
+                        s_dt = datetime.datetime.fromisoformat(r["sent_at"])
+                        r_dt = datetime.datetime.fromisoformat(r["responded_at"])
+                        d_min = (r_dt - s_dt).total_seconds() / 60.0
+                        if 0 <= d_min <= 240:
+                            entry["delays"].append(d_min)
+                    except Exception:
+                        pass
+
+        for entry in by_shift.values():
+            delays = entry.pop("delays")
+            entry["avg_delay_min"] = round(sum(delays) / len(delays), 1) if delays else None
+
+        rate_pct = round((responded_total / pushed_total) * 100.0, 1) if pushed_total > 0 else 0.0
+        return {
+            "pushed_days": pushed_total,
+            "responded_days": responded_total,
+            "response_rate_pct": rate_pct,
+            "by_shift": by_shift,
+        }
+
+    def apply_weekly_feedback(
+        self,
+        iso_week: str,
+        reason: str,
+        base_times: dict[str, str],
+        now: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Record weekly feedback reason and apply deterministic rule (no nagging, no extra pushes).
+
+        Rules:
+        - bad_time: shift push time by +30m (clamped within base ± 60m) for lowest-response shift
+        - useless_content / too_tired: downgrade cadence to 'alternate' (keep 'paused' if already paused)
+        - forgot: keep current schedule & cadence (never add reminders)
+        """
+        if reason not in VALID_FEEDBACK_REASONS:
+            raise ValueError(f"Invalid feedback reason: {reason}")
+
+        current = now.astimezone(SG_TZ) if now else now_sg()
+        detail: dict[str, Any] = {"iso_week": iso_week, "reason": reason}
+
+        if reason == "bad_time":
+            action = "shift_time"
+            # Pick shift with lowest response rate this week, else most recent pushed shift, else 'early'
+            stats = self.get_weekly_response_stats(current.date())
+            by_shift = stats["by_shift"]
+            target_shift = None
+            if by_shift:
+                target_shift = min(
+                    by_shift.keys(),
+                    key=lambda s: (
+                        by_shift[s]["responded"] / max(1, by_shift[s]["pushed"]),
+                        -by_shift[s]["pushed"],
+                    ),
+                )
+            if not target_shift or target_shift not in base_times:
+                target_shift = next(iter(base_times.keys()), "early")
+            base_str = base_times[target_shift]
+            existing = self.get_shift_time_adjustments().get(target_shift)
+            cur_str = existing["adjusted_time"] if existing else base_str
+            base_min = _hhmm_to_minutes(base_str)
+            cur_min = _hhmm_to_minutes(cur_str)
+            # Nudge +30m; if already at upper +60m cap, nudge -30m from base
+            candidate = cur_min + 30 if cur_min + 30 <= base_min + 60 else base_min - 30
+            adj = self.set_shift_time_adjustment(
+                shift_type=target_shift,
+                adjusted_time=_minutes_to_hhmm(candidate),
+                base_time=base_str,
+                reason="weekly_feedback_bad_time",
+                now=current,
+                announced_in_weekly=True,
+            )
+            detail["shift_type"] = target_shift
+            detail["new_time"] = adj["adjusted_time"]
+
+        elif reason in ("useless_content", "too_tired"):
+            action = "reduce_cadence"
+            cur_mode = self.get_cadence_state()["mode"]
+            if cur_mode != "paused":
+                self.set_cadence_mode("alternate", now=current, reduced_notice_pending=False)
+            detail["mode"] = self.get_cadence_state()["mode"]
+
+        else:  # forgot
+            action = "keep"
+            detail["mode"] = self.get_cadence_state()["mode"]
+
+        detail["action"] = action
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO weekly_feedback (iso_week, reason, action, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(iso_week) DO UPDATE SET
+                    reason = excluded.reason,
+                    action = excluded.action,
+                    created_at = excluded.created_at
+                """,
+                (iso_week, reason, action, current.isoformat()),
+            )
+        return detail
+
+    def get_weekly_feedback(self, iso_week: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT iso_week, reason, action, created_at FROM weekly_feedback WHERE iso_week = ?",
+                (iso_week,),
+            ).fetchone()
+        return dict(row) if row else None
