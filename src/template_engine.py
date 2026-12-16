@@ -74,4 +74,16 @@ def render_and_save(json_data: dict) -> str:
         os.fsync(f.fileno())
         
     logger.info(f"✅ Saved and synced: {file_path}")
+
+    # Phase 2.5: Direct Telegram push for newly generated skill cards (bypasses Drive sync)
+    if target_dir == SKILLS_DIR:
+        try:
+            try:
+                from telegram_notify import notify_new_card_async
+            except ImportError:
+                from src.telegram_notify import notify_new_card_async
+            notify_new_card_async(file_path, card_data=json_data, source="inbox")
+        except Exception as e:
+            logger.error(f"Card push hook failed (non-fatal): {e}")
+
     return file_path

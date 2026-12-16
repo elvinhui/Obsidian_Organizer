@@ -133,6 +133,10 @@ class HabitStore:
                     updated_at             TEXT NOT NULL,
                     reduced_notice_pending INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS card_reads (
+                    card_title TEXT PRIMARY KEY,
+                    read_at    TEXT NOT NULL
+                );
                 """
             )
             # Safe migration for existing habit.db created before ignored column existed
@@ -380,6 +384,43 @@ class HabitStore:
                 "UPDATE push_snoozes SET sent = 1 WHERE date = ?",
                 (date_str,),
             )
+
+    def mark_card_read(
+        self,
+        card_title: str,
+        now: datetime.datetime | None = None,
+    ) -> bool:
+        """Record that the user clicked '读过了' on a card (Phase 2.5)."""
+        clean = (card_title or "").strip()
+        if not clean:
+            return False
+        ts = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO card_reads (card_title, read_at)
+                VALUES (?, ?)
+                ON CONFLICT(card_title) DO UPDATE SET read_at = excluded.read_at
+                """,
+                (clean, ts),
+            )
+        return True
+
+    def get_read_card_titles(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT card_title FROM card_reads").fetchall()
+        return {row["card_title"] for row in rows}
+
+    def is_card_read(self, card_title: str) -> bool:
+        clean = (card_title or "").strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM card_reads WHERE card_title = ?",
+                (clean,),
+            ).fetchone()
+        return row is not None
 
     def get_cadence_state(self) -> dict[str, Any]:
         """Return current push cadence state ({mode, updated_at, reduced_notice_pending})."""

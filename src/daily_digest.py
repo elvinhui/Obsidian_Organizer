@@ -110,8 +110,34 @@ def generate_digest(cards: list[dict]) -> str:
     return response.text
 
 
-def extract_and_save_open_questions(digest_text: str):
-    """Parses open questions from the digest and creates individual .md files."""
+def _extract_card_excerpt(content: str, max_chars: int = 120) -> str:
+    """Extract a one-sentence core concept excerpt from a skill card markdown body."""
+    if not content:
+        return ""
+    match = re.search(
+        r"(?:核心概念|核心原理|一句话|Core Concept)[^\n]*\n+([^\n#]+)",
+        content,
+        re.IGNORECASE,
+    )
+    if match:
+        line = match.group(1).strip().lstrip("> -*")
+    else:
+        # Fallback: first non-empty body line after YAML frontmatter
+        body = re.sub(r"^---\s*\n.*?\n---\s*\n", "", content, count=1, flags=re.DOTALL)
+        lines = [
+            ln.strip().lstrip("#> -*")
+            for ln in body.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        line = lines[0] if lines else ""
+    line = " ".join(line.split())
+    if len(line) > max_chars:
+        line = line[: max_chars - 1] + "…"
+    return line
+
+
+def extract_and_save_open_questions(digest_text: str, cards: list[dict] | None = None):
+    """Parses open questions from the digest and creates individual .md files with source card context."""
     # Find the section "开放性思考" (matches ##, ###, or bold)
     match = re.search(r'(?:#{2,4}|\*\*).*?开放性思考.*?\n(.*?)(?:---|#{2,4}|$)', digest_text, re.DOTALL)
     if not match:
@@ -129,6 +155,27 @@ def extract_and_save_open_questions(digest_text: str):
         return
 
     os.makedirs(OPEN_QUESTIONS_DIR, exist_ok=True)
+
+    # Build source card metadata and excerpts (Phase 2.5.2)
+    source_links = []
+    excerpt_lines = []
+    for c in (cards or []):
+        card_title = str(c.get("filename", "")).replace(".md", "").strip()
+        if not card_title:
+            continue
+        source_links.append(f"[[{card_title}]]")
+        excerpt = _extract_card_excerpt(c.get("content", ""))
+        if excerpt:
+            excerpt_lines.append(f"- **《{card_title}》**：{excerpt}")
+        else:
+            excerpt_lines.append(f"- **《{card_title}》**")
+
+    related_line = f"关联卡片: {'、'.join(source_links)}\n" if source_links else ""
+    excerpt_section = (
+        "\n## 📎 来源卡片摘录\n" + "\n".join(excerpt_lines) + "\n"
+        if excerpt_lines
+        else ""
+    )
     
     for q in questions:
         # Extract title from before the colon, handling optional bold ** 
@@ -157,13 +204,13 @@ def extract_and_save_open_questions(digest_text: str):
 创建时间: {now}
 标签: #深度思考 #认知复盘
 状态: 持续迭代
----
+{related_line}---
 # 💭 开放性思考：{title}
 
 ## ❓ 命题重述 (The Prompt)
 > **当前思考的问题是：**
 > {clean_question}
-
+{excerpt_section}
 ## 🎯 核心破局点 (My Stance)
 > **一句话回答：** 
 
@@ -239,9 +286,9 @@ def generate_and_save_digest(days: int = 1, weekly: bool | None = None) -> str |
 
     logger.info(f"✅ Digest saved and synced: {filepath}")
     
-    # Automatically extract and save open questions
+    # Automatically extract and save open questions with source card context
     try:
-        extract_and_save_open_questions(digest_content)
+        extract_and_save_open_questions(digest_content, cards=cards)
     except Exception as e:
         logger.error(f"Error parsing open questions: {e}")
         

@@ -136,27 +136,28 @@ def test_run_pipeline_v2_defaults_and_v1_rollback(monkeypatch, tmp_path, capsys)
     assert "explorer" not in calls
     assert "laap" not in calls
     assert "asset_radar" not in calls
-    assert not any(isinstance(c, tuple) and c[0] == "digest" for c in calls)
+    # Weekly digest runs on Wednesday when >=7 days since last run (no Monday lock-in)
+    assert ("digest", 7, True) in calls
+    assert seen_intervals["weekly_digest"] == 7
     assert seen_intervals["idea_to_project"] == 7
     assert seen_intervals["skill_merger"] == 14
     assert seen_intervals["auto_linker"] == 7
     assert seen_intervals["polar_star_dashboard"] == 7
     assert "Pipeline summary" in captured.err
 
-    # --- 1b) Monday with v2 defaults runs weekly digest (days=7, weekly=True) ---
-    class MondayDate(datetime.date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 12, 14)
+    # --- 1b) When weekly_digest already ran within 7 days, it is skipped ---
+    class RecentlyRanAura(FakeAura):
+        def should_run_task(self, name, interval_days=1):
+            seen_intervals[name] = interval_days
+            return name != "weekly_digest"
 
-    monkeypatch.setattr(pipeline_main.datetime, "date", MondayDate)
+    monkeypatch.setattr(pipeline_main, "get_engine", lambda: RecentlyRanAura())
     calls.clear()
     pipeline_main.run_pipeline()
-    assert ("digest", 7, True) in calls
-    assert "weekly_report" in calls
+    assert not any(isinstance(c, tuple) and c[0] == "digest" for c in calls)
 
-    # Restore Wednesday for v1 rollback check
-    monkeypatch.setattr(pipeline_main.datetime, "date", FixedDate)
+    # Restore FakeAura for v1 rollback check
+    monkeypatch.setattr(pipeline_main, "get_engine", lambda: FakeAura())
 
     # --- 2) Flip all switches back to v1 -> full v1 behavior ---
     calls.clear()

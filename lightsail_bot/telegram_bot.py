@@ -967,6 +967,20 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         transcript = await asyncio.to_thread(upload_and_process_with_gemini, temp_path, prompt)
         
         logger.info(f"Voice transcript: {transcript}")
+
+        # Phase 2.5.2: If user is answering an open question, save voice transcript as the answer
+        oq_pick = context.user_data.get("answering_oq")
+        if oq_pick:
+            await update.message.reply_text(f"🎙️ 听写完成：\n{transcript}\n\n⏳ 正在将您的语音回答归档到知识库...")
+            from open_questions import save_answer
+            success = await asyncio.to_thread(save_answer, oq_pick, transcript)
+            if success:
+                await update.message.reply_text("✅ 语音回答已记录，该笔记状态已更新为「已回答」。")
+                context.user_data.pop("answering_oq", None)
+            else:
+                await update.message.reply_text("❌ 保存失败，请查看服务器日志。")
+            return
+
         await update.message.reply_text(f"🎙️ 听写完成：\n{transcript}\n\n正在进行分类入库...")
         
         category = await asyncio.to_thread(classify_and_save, f"[语音记录] {transcript}")
@@ -1163,21 +1177,150 @@ def make_push_job(habit_item):
 
 
 
-async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handles clicks on 'Answer Open Question' button."""
+def build_oq_markup() -> InlineKeyboardMarkup:
+    """Inline keyboard for v2.5 open questions with context."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✍️ 回答（3 句话）", callback_data="answer_oq"),
+            InlineKeyboardButton("⏭ 换一题", callback_data="oq:next"),
+            InlineKeyboardButton("🙈 这题跳过", callback_data="oq:skip"),
+        ]
+    ])
+
+
+def _extract_title_from_card_message(text: str) -> str:
+    """Extract card title from pushed summary message containing 《标题》."""
+    match = re.search(r"《([^》]+)》", text or "")
+    return match.group(1).strip() if match else ""
+
+
+async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles clicks on pushed card inline buttons: card:read:, card:full:, card:quiz:."""
     query = update.callback_query
+    data = query.data or ""
+    msg_text = query.message.text if query.message else ""
+    card_title = _extract_title_from_card_message(msg_text)
+
+    if data.startswith("card:read:"):
+        if card_title:
+            habit_store.mark_card_read(card_title, now=now_sg())
+            await query.answer(f"👍 已记为读过：《{card_title}》")
+        else:
+            await query.answer("👍 已记录")
+        return
+
+    if data.startswith("card:full:"):
+        await query.answer("📄 正在获取全文...")
+        if not card_title:
+            await query.message.reply_text("⚠️ 无法识别卡片标题。")
+            return
+        local_path = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
+        if os.path.exists(local_path):
+            with open(local_path, "rb") as f:
+                await query.message.reply_document(document=f, filename=f"{card_title}.md")
+            return
+        # Fallback via rclone cat when FUSE doesn't have it yet
+        remote = mount_path_to_remote(local_path)
+        proc = await asyncio.to_thread(
+            subprocess.run, ["rclone", "cat", remote], capture_output=True, timeout=20
+        )
+        if proc.returncode == 0 and proc.stdout:
+            temp_path = os.path.join(tempfile.gettempdir(), f"card_{uuid4()}.md")
+            try:
+                with open(temp_path, "wb") as f:
+                    f.write(proc.stdout)
+                with open(temp_path, "rb") as f:
+                    await query.message.reply_document(document=f, filename=f"{card_title}.md")
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+        else:
+            await query.message.reply_text(f"⚠️ 暂未找到《{card_title}》全文文件（可能正在同步中）。")
+        return
+
+    if data.startswith("card:quiz:"):
+        await query.answer("💭 正在为你出题...")
+        if card_title:
+            habit_store.mark_card_read(card_title, now=now_sg())
+            from open_questions import format_open_question_html, pick_random_unanswered_question
+            pick_data = await asyncio.to_thread(
+                pick_random_unanswered_question,
+                OBSIDIAN_BASE_PATH,
+                {card_title},
+            )
+            if pick_data:
+                context.bot_data["oq_latest_pick"] = pick_data
+                await query.message.reply_text(
+                    format_open_question_html(pick_data),
+                    reply_markup=build_oq_markup(),
+                    parse_mode="HTML",
+                )
+                return
+        await query.message.reply_text(f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）")
+
+
+async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles clicks on Open Question buttons: answer_oq, oq:next, oq:skip."""
+    query = update.callback_query
+    data = query.data or ""
+
+    if data.startswith("answer_oq"):
+        await query.answer()
+        if "oq_latest_pick" not in context.bot_data:
+            await query.message.reply_text("❌ 题目已过期或丢失。")
+            return
+        context.user_data['answering_oq'] = context.bot_data["oq_latest_pick"]
+        await query.message.reply_text("👇 请直接打字或发语音输入您的回答（建议不超过 3 句话）：")
+        return
+
+    if data == "oq:skip":
+        pick_data = context.bot_data.get("oq_latest_pick")
+        if not pick_data:
+            await query.answer("题目已过期")
+            return
+        from open_questions import skip_question
+        ok = await asyncio.to_thread(skip_question, pick_data)
+        if ok:
+            await query.answer("🙈 已跳过该题，后续不再抽到")
+            try:
+                await query.edit_message_text("🙈 已跳过这道开放性思考题，后续不再重复抽取。")
+            except BadRequest:
+                pass
+        else:
+            await query.answer("跳过失败，请查看日志")
+        return
+
+    if data == "oq:next":
+        await query.answer("⏭ 正在换一题...")
+        current_pick = context.bot_data.get("oq_latest_pick") or {}
+        exclude_fn = current_pick.get("filename")
+        from open_questions import format_open_question_html, pick_random_unanswered_question
+        read_titles = habit_store.get_read_card_titles()
+        new_pick = await asyncio.to_thread(
+            pick_random_unanswered_question,
+            OBSIDIAN_BASE_PATH,
+            read_titles,
+            exclude_fn,
+        )
+        if not new_pick:
+            await query.message.reply_text("🎉 没有更多可抽取的已读卡片思考题啦！")
+            return
+        context.bot_data["oq_latest_pick"] = new_pick
+        try:
+            await query.edit_message_text(
+                format_open_question_html(new_pick),
+                reply_markup=build_oq_markup(),
+                parse_mode="HTML",
+            )
+        except BadRequest:
+            await query.message.reply_text(
+                format_open_question_html(new_pick),
+                reply_markup=build_oq_markup(),
+                parse_mode="HTML",
+            )
+        return
+
     await query.answer()
-    
-    data = query.data
-    if not data.startswith("answer_oq"):
-        return
-        
-    if "oq_latest_pick" not in context.bot_data:
-        await query.message.reply_text("❌ 题目已过期或丢失。")
-        return
-        
-    context.user_data['answering_oq'] = context.bot_data["oq_latest_pick"]
-    await query.message.reply_text("👇 请在下方直接输入您的回答（强制输出，建议不超过3句话）：")
 
 async def screentime_audit_job(context: ContextTypes.DEFAULT_TYPE):
     logger.info("Running scheduled RescueTime screentime audit job...")
@@ -1255,26 +1398,34 @@ async def open_question_job(context: ContextTypes.DEFAULT_TYPE):
         return
         
     try:
-        from open_questions import pick_random_unanswered_question
-        import asyncio
-        pick_data = await asyncio.to_thread(pick_random_unanswered_question, OBSIDIAN_BASE_PATH)
+        from open_questions import format_open_question_html, pick_random_unanswered_question
+        read_titles = habit_store.get_read_card_titles()
+        pick_data = await asyncio.to_thread(
+            pick_random_unanswered_question,
+            OBSIDIAN_BASE_PATH,
+            read_titles,
+        )
         
         if not pick_data:
             for chat_id in users:
-                await context.bot.send_message(chat_id=chat_id, text="🎉 恭喜！所有的开放性思考题目都已回答完毕！积压清零！")
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="🎉 暂无可抽取的开放性思考题（未点过「读过了」的新卡片不会出题）。",
+                )
             return
             
         context.bot_data["oq_latest_pick"] = pick_data
-        title = pick_data["filename"].replace(".md", "")
-        prompt = pick_data["prompt"]
-        
-        message_text = f"💡 **【每日开放性思考】**\n\n**{title}**\n\n{prompt}"
-        keyboard = [[InlineKeyboardButton("✍️ 开始回答 (限3句话)", callback_data="answer_oq")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        message_text = format_open_question_html(pick_data)
+        reply_markup = build_oq_markup()
         
         for chat_id in users:
             try:
-                await context.bot.send_message(chat_id=chat_id, text=message_text, reply_markup=reply_markup, parse_mode="Markdown")
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=message_text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
+                )
             except Exception as e:
                 logger.error(f"Failed to send open question to {chat_id}: {e}")
     except Exception as e:
@@ -1328,28 +1479,34 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         lines.append("• 推送节奏：当前为隔天推（周一/三/五），发 /daily 恢复每天，发 /pause 暂停")
 
     reply_markup = None
+    parse_mode = None
     try:
-        from open_questions import pick_random_unanswered_question
+        from open_questions import format_open_question_html, pick_random_unanswered_question
 
-        pick_data = await asyncio.to_thread(pick_random_unanswered_question, OBSIDIAN_BASE_PATH)
+        read_titles = habit_store.get_read_card_titles()
+        pick_data = await asyncio.to_thread(
+            pick_random_unanswered_question, OBSIDIAN_BASE_PATH, read_titles
+        )
         if pick_data:
             context.bot_data["oq_latest_pick"] = pick_data
-            oq_title = pick_data["filename"].replace(".md", "")
-            oq_prompt = pick_data["prompt"]
-            lines.extend(["", "💭 本周开放性思考", f"{oq_title}", f"{oq_prompt}"])
-            reply_markup = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("✍️ 开始回答 (限3句话)", callback_data="answer_oq")]]
-            )
+            import html as _html
+            escaped_header = "\n".join(_html.escape(ln) for ln in lines)
+            message_text = f"{escaped_header}\n\n{format_open_question_html(pick_data)}"
+            reply_markup = build_oq_markup()
+            parse_mode = "HTML"
+        else:
+            message_text = "\n".join(lines)
     except Exception as e:
         logger.error(f"Failed to attach weekly open question: {e}")
+        message_text = "\n".join(lines)
 
-    message_text = "\n".join(lines)
     for chat_id in users:
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=message_text,
                 reply_markup=reply_markup,
+                parse_mode=parse_mode,
             )
         except Exception as e:
             logger.error(f"Failed to send weekly summary to {chat_id}: {e}")
@@ -1396,7 +1553,8 @@ def main() -> None:
 
     # Callbacks
     application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^(habit2:|habit_done:)"))
-    application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^answer_oq"))
+    application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^(answer_oq|oq:)"))
+    application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
 
     # Scheduled Pushes (Asia/Singapore, UTC+8)
     if application.job_queue:

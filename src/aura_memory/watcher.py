@@ -200,6 +200,16 @@ class AuraMemoryEventHandler(FileSystemEventHandler):
             if record:
                 self.db.upsert_record(record)
                 logger.info(f"⚡ AuraMemory Watchdog synced note: {record.title} ({record.category})")
+                # Phase 2.5: Watcher fallback for newly created skill cards (deduped via pushed_cards)
+                if record.category == "skills":
+                    try:
+                        try:
+                            from ..telegram_notify import notify_new_card_async
+                        except (ImportError, ValueError):
+                            from src.telegram_notify import notify_new_card_async
+                        notify_new_card_async(file_path, source="watcher")
+                    except Exception as notify_err:
+                        logger.error(f"Watcher card push failed (non-fatal): {notify_err}")
             else:
                 logger.warning(f"Could not parse note from {file_path}")
         except Exception as e:

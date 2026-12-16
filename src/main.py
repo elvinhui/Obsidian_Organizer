@@ -101,6 +101,13 @@ def process_task(task: dict):
                 f.write(md_content)
                 
             logger.info(f"✅ Feynman-Juicer generated: {out_file}")
+
+            # Phase 2.5: Direct Telegram push (non-blocking, never fails pipeline)
+            try:
+                from telegram_notify import notify_new_card_async
+                notify_new_card_async(out_file, card_data=data, source="inbox")
+            except Exception as notify_err:
+                logger.error(f"Feynman-Juicer card push failed (non-fatal): {notify_err}")
             
             # Cleanup
             if os.path.exists(audio_path):
@@ -191,6 +198,16 @@ def run_pipeline():
                 success_count += 1
         logger.info(f"Finished processing Inbox: {success_count}/{len(tasks)} handled.")
 
+    # Phase 1.5 (v2.5): Polling fallback for unpushed new skill cards (first deploy seeds existing cards)
+    try:
+        from config import SKILLS_DIR
+        from telegram_notify import poll_new_cards
+        poll_stats = poll_new_cards(SKILLS_DIR)
+        if poll_stats.get("single") or poll_stats.get("merged"):
+            logger.info(f"📲 Card push poll fallback: {poll_stats}")
+    except Exception as e:
+        logger.error(f"Card push polling fallback failed (non-fatal): {e}")
+
     # Phase 2: Convert ideas to projects (v2 default: enabled, weekly interval_days=7)
     if not cfg["enable_idea_to_project"]:
         logger.info("💡 Skipping Phase 2 Idea-to-Project (ENABLE_IDEA_TO_PROJECT=false).")
@@ -223,17 +240,14 @@ def run_pipeline():
             logger.error(f"Anki generation failed: {e}")
             logger.debug(traceback.format_exc())
 
-    # Phase 4: Knowledge digest (v2 default: weekly on Monday with days=7; flip ENABLE_WEEKLY_DIGEST=false for v1 daily)
+    # Phase 4: Knowledge digest (v2 default: weekly every >=7 days, catch-up on any day if missed; flip ENABLE_WEEKLY_DIGEST=false for v1 daily)
     if cfg["enable_weekly_digest"]:
         weekly_digest_path = os.path.join(
             OBSIDIAN_BASE_PATH, "03 资产库_Areas", "每日复盘", f"知识周报_{today_str}.md"
         )
-        if today.weekday() != 0:
-            logger.info("📰 Skipping Phase 4 Weekly Digest (not Monday).")
-            skipped_phases.append("Phase 4 WeeklyDigest (not Monday)")
-        elif os.path.exists(weekly_digest_path) or not aura_engine.should_run_task("weekly_digest", interval_days=6):
-            logger.info("📰 Skipping Phase 4 Weekly Digest (already generated this week).")
-            skipped_phases.append("Phase 4 WeeklyDigest (already generated)")
+        if os.path.exists(weekly_digest_path) or not aura_engine.should_run_task("weekly_digest", interval_days=7):
+            logger.info("📰 Skipping Phase 4 Weekly Digest (generated within 7 days).")
+            skipped_phases.append("Phase 4 WeeklyDigest (interval<7d)")
         else:
             try:
                 logger.info("📰 Generating weekly knowledge digest (days=7)...")
