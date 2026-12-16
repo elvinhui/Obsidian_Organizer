@@ -78,25 +78,29 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 MOUNT_POINT = "/mnt/gdrive"
 
-raw_base_path = os.getenv("OBSIDIAN_BASE_PATH", "/mnt/gdrive/Obsidian/Knowledge Base").strip()
-# Robust normalization: Split by / or \ and strip spaces from all components
-path_parts = [p.strip() for p in re.split(r'[/\\]', raw_base_path) if p.strip()]
-if raw_base_path.startswith("/") or raw_base_path.startswith("\\"):
-    OBSIDIAN_BASE_PATH = "/" + "/".join(path_parts)
-else:
-    OBSIDIAN_BASE_PATH = "/".join(path_parts)
+def _normalize_env_path(raw: str) -> str:
+    """Normalize env path: strip surrounding quotes and per-component whitespace/quotes."""
+    cleaned = (raw or "").strip().strip('"').strip("'").strip()
+    if not cleaned:
+        return ""
+    is_abs = cleaned.startswith("/") or cleaned.startswith("\\")
+    parts = [p.strip().strip('"').strip("'").strip() for p in re.split(r'[/\\]', cleaned)]
+    parts = [p for p in parts if p]
+    return ("/" if is_abs else "") + "/".join(parts)
+
+
+raw_base_path = os.getenv("OBSIDIAN_BASE_PATH", "/mnt/gdrive/Obsidian/Knowledge Base")
+OBSIDIAN_BASE_PATH = _normalize_env_path(raw_base_path) or "/mnt/gdrive/Obsidian/Knowledge Base"
 
 if not INBOX_DIR:
     INBOX_DIR = os.path.join(OBSIDIAN_BASE_PATH, "00 Inbox (收件箱)")
 else:
-    inbox_parts = [p.strip() for p in re.split(r'[/\\]', INBOX_DIR) if p.strip()]
-    INBOX_DIR = ("/" if INBOX_DIR.startswith("/") or INBOX_DIR.startswith("\\") else "") + "/".join(inbox_parts)
+    INBOX_DIR = _normalize_env_path(INBOX_DIR)
 
 if not IDEAS_DIR:
     IDEAS_DIR = os.path.join(OBSIDIAN_BASE_PATH, "01 灵感库_Ideas")
 else:
-    ideas_parts = [p.strip() for p in re.split(r'[/\\]', IDEAS_DIR) if p.strip()]
-    IDEAS_DIR = ("/" if IDEAS_DIR.startswith("/") or IDEAS_DIR.startswith("\\") else "") + "/".join(ideas_parts)
+    IDEAS_DIR = _normalize_env_path(IDEAS_DIR)
 
 DAILY_NOTES_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "日记")
 CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
@@ -1318,63 +1322,93 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     data = query.data or ""
     msg_text = query.message.text if query.message else ""
     card_title = _extract_title_from_card_message(msg_text)
+    logger.info(f"card_callback_handler triggered: data={data!r}, card_title={card_title!r}")
 
-    if data.startswith("card:read:"):
-        if card_title:
-            habit_store.mark_card_read(card_title, now=now_sg())
-            await query.answer(f"👍 已记为读过：《{card_title}》")
-        else:
-            await query.answer("👍 已记录")
-        return
-
-    if data.startswith("card:full:"):
-        await query.answer("📄 正在获取全文...")
-        if not card_title:
-            await query.message.reply_text("⚠️ 无法识别卡片标题。")
+    try:
+        if data.startswith("card:read:"):
+            if card_title:
+                habit_store.mark_card_read(card_title, now=now_sg())
+                await query.answer(f"👍 已记为读过：《{card_title}》")
+            else:
+                logger.warning(f"card:read: could not extract card_title from message: {msg_text[:80]!r}")
+                await query.answer("⚠️ 无法识别卡片标题")
+                if query.message:
+                    await query.message.reply_text("⚠️ 无法从消息中识别卡片标题，未能标记已读。")
             return
-        local_path = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
-        if os.path.exists(local_path):
-            with open(local_path, "rb") as f:
-                await query.message.reply_document(document=f, filename=f"{card_title}.md")
-            return
-        # Fallback via rclone cat when FUSE doesn't have it yet
-        remote = mount_path_to_remote(local_path)
-        proc = await asyncio.to_thread(
-            subprocess.run, ["rclone", "cat", remote], capture_output=True, timeout=20
-        )
-        if proc.returncode == 0 and proc.stdout:
-            temp_path = os.path.join(tempfile.gettempdir(), f"card_{uuid4()}.md")
-            try:
-                with open(temp_path, "wb") as f:
-                    f.write(proc.stdout)
-                with open(temp_path, "rb") as f:
-                    await query.message.reply_document(document=f, filename=f"{card_title}.md")
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-        else:
-            await query.message.reply_text(f"⚠️ 暂未找到《{card_title}》全文文件（可能正在同步中）。")
-        return
 
-    if data.startswith("card:quiz:"):
-        await query.answer("💭 正在为你出题...")
-        if card_title:
-            habit_store.mark_card_read(card_title, now=now_sg())
-            from open_questions import format_open_question_html, pick_random_unanswered_question
-            pick_data = await asyncio.to_thread(
-                pick_random_unanswered_question,
-                OBSIDIAN_BASE_PATH,
-                {card_title},
-            )
-            if pick_data:
-                context.bot_data["oq_latest_pick"] = pick_data
-                await query.message.reply_text(
-                    format_open_question_html(pick_data),
-                    reply_markup=build_oq_markup(),
-                    parse_mode="HTML",
-                )
+        if data.startswith("card:full:"):
+            await query.answer("📄 正在获取全文...")
+            if not card_title:
+                logger.warning(f"card:full: empty card_title from message: {msg_text[:80]!r}")
+                if query.message:
+                    await query.message.reply_text("⚠️ 无法识别卡片标题，无法获取全文。")
                 return
-        await query.message.reply_text(f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）")
+            local_path = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
+            if os.path.exists(local_path):
+                with open(local_path, "rb") as f:
+                    await query.message.reply_document(document=f, filename=f"{card_title}.md")
+                return
+            # Fallback via rclone cat when FUSE doesn't have it yet
+            remote = mount_path_to_remote(local_path)
+            logger.info(f"card:full: local missing ({local_path}), trying rclone cat {remote}")
+            proc = await asyncio.to_thread(
+                subprocess.run, ["rclone", "cat", remote], capture_output=True, timeout=20
+            )
+            if proc.returncode == 0 and proc.stdout:
+                temp_path = os.path.join(tempfile.gettempdir(), f"card_{uuid4()}.md")
+                try:
+                    with open(temp_path, "wb") as f:
+                        f.write(proc.stdout)
+                    with open(temp_path, "rb") as f:
+                        await query.message.reply_document(document=f, filename=f"{card_title}.md")
+                finally:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+            else:
+                stderr_msg = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
+                logger.warning(
+                    f"card:full: failed to fetch {card_title!r} (local={local_path}, remote={remote}, rc={proc.returncode}, stderr={stderr_msg!r})"
+                )
+                await query.message.reply_text(
+                    f"⚠️ 未找到《{card_title}》全文文件（本地与云端均未读取到"
+                    + (f"：{stderr_msg}" if stderr_msg else "，可能仍在同步中")
+                    + "）。"
+                )
+            return
+
+        if data.startswith("card:quiz:"):
+            await query.answer("💭 正在为你出题...")
+            if card_title:
+                habit_store.mark_card_read(card_title, now=now_sg())
+                from open_questions import format_open_question_html, pick_random_unanswered_question
+                pick_data = await asyncio.to_thread(
+                    pick_random_unanswered_question,
+                    OBSIDIAN_BASE_PATH,
+                    {card_title},
+                )
+                if pick_data:
+                    context.bot_data["oq_latest_pick"] = pick_data
+                    await query.message.reply_text(
+                        format_open_question_html(pick_data),
+                        reply_markup=build_oq_markup(),
+                        parse_mode="HTML",
+                    )
+                    return
+            await query.message.reply_text(
+                f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）"
+            )
+            return
+
+        logger.warning(f"card_callback_handler received unhandled callback data: {data!r}")
+        await query.answer("⚠️ 未知操作")
+    except Exception as e:
+        logger.exception(f"card_callback_handler failed (data={data!r}, card_title={card_title!r}): {e}")
+        try:
+            await query.answer("❌ 处理失败")
+        except Exception:
+            pass
+        if query.message:
+            await query.message.reply_text(f"❌ 卡片操作失败：{e}")
 
 
 async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

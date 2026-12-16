@@ -561,3 +561,19 @@ Furthermore, the error notification sent to Telegram displays garbled mojibake t
 
 
 
+
+---
+
+## 28. Quoted `.env` Path Values Breaking Absolute Path Resolution & Silent Callback Failures
+
+### 🔴 Symptom
+1. When `.env` or systemd `EnvironmentFile` wraps paths in quotes (e.g. `OBSIDIAN_BASE_PATH="/mnt/gdrive/Obsidian/Knowledge Base"`), `telegram_bot.py` preserves the literal quotes, causing `raw_base_path.startswith("/")` to evaluate to `False`, breaking `os.path.join` and `rclone` remote path mapping.
+2. Clicking inline buttons in `card_callback_handler` (`card:full:`, `card:read:`, `card:quiz:`) could fail silently with no user reply when an unexpected exception occurred.
+
+### 🔍 Root Cause
+1. Path normalization only called `.strip()` (whitespace) without stripping surrounding single/double quotes on the raw string and per path component.
+2. `card_callback_handler` lacked entry logging and a top-level `try/except` fallback with `logger.exception` + user-facing `reply_text`.
+
+### 🟩 Verified Solution
+1. Added `_normalize_env_path()` in `lightsail_bot/telegram_bot.py` to strip surrounding quotes and whitespace from both the full string and every path component (`p.strip().strip('"').strip("'").strip()`), so `.env` works identically with or without quotes.
+2. Added entry logging (`data` and `card_title`), detailed `rclone` failure warning logs, and a top-level `try/except` in `card_callback_handler` that logs the traceback via `logger.exception` and always sends a clear error message via `reply_text`.

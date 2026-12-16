@@ -178,3 +178,13 @@ def test_open_questions_context_read_gate_spoiler_and_skip(monkeypatch, tmp_path
     # Skip question -> state becomes 已跳过 -> never picked again
     assert skip_question(pick) is True
     assert pick_random_unanswered_question(str(tmp_path), read_card_titles=store.get_read_card_titles()) is None
+
+
+def test_env_path_normalization_strips_quotes(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    import telegram_bot as tb
+
+    assert tb._normalize_env_path('"/mnt/gdrive/Obsidian/Knowledge Base"') == "/mnt/gdrive/Obsidian/Knowledge Base"
+    assert tb._normalize_env_path("'/mnt/gdrive/Obsidian/Knowledge Base'") == "/mnt/gdrive/Obsidian/Knowledge Base"
+    assert tb._normalize_env_path("/mnt/gdrive/Obsidian / Knowledge Base ") == "/mnt/gdrive/Obsidian/Knowledge Base"
