@@ -14,7 +14,7 @@ import frontmatter
 import sys
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
-from config import SKILLS_DIR, INSIGHTS_DIR, OBSIDIAN_BASE_PATH
+from config import SKILLS_DIR, INSIGHTS_DIR, OBSIDIAN_BASE_PATH, MAX_DAILY_REVIEWS, env_int
 
 from auto_linker import extract_card_info, cosine_similarity, generate_embeddings, client, SIMILARITY_THRESHOLD
 
@@ -24,7 +24,11 @@ from google.genai import types
 logger = logging.getLogger(__name__)
 
 REVIEW_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "每日复习")
-MAX_DAILY_REVIEWS = 7
+
+
+def get_max_daily_reviews() -> int:
+    """Return configured daily review cap (env MAX_DAILY_REVIEWS, v2 default=1)."""
+    return env_int("MAX_DAILY_REVIEWS", MAX_DAILY_REVIEWS)
 
 def calculate_card_priority(title: str, filepath: str, interval: int) -> float:
     """
@@ -71,7 +75,7 @@ def _update_card_frontmatter_date(filepath: str, new_date_str: str):
     """Compatibility wrapper for updating date."""
     _update_card_frontmatter_meta(filepath, new_date_str)
 
-def stagger_and_cap_due_cards(due_cards: list, today: datetime.date, engine=None, max_daily: int = MAX_DAILY_REVIEWS) -> list:
+def stagger_and_cap_due_cards(due_cards: list, today: datetime.date, engine=None, max_daily: int | None = None) -> list:
     """
     Intelligent Anti-Snowball Cap:
     1. If len(due_cards) <= max_daily, return due_cards.
@@ -80,6 +84,8 @@ def stagger_and_cap_due_cards(due_cards: list, today: datetime.date, engine=None
     4. Auto-stagger overflow overdue cards evenly across future days (e.g. next 1..N days).
     5. Sync new dates to SQLite ledger and file frontmatters.
     """
+    if max_daily is None:
+        max_daily = get_max_daily_reviews()
     if len(due_cards) <= max_daily:
         return due_cards
 
@@ -497,8 +503,8 @@ def process_spaced_review_fast(engine) -> str | None:
         for item in due_items
     ]
     
-    # Apply Anti-Snowball Staggering & Capping (Max 7)
-    due_cards = stagger_and_cap_due_cards(due_cards, today, engine=engine, max_daily=MAX_DAILY_REVIEWS)
+    # Apply Anti-Snowball Staggering & Capping (configurable via MAX_DAILY_REVIEWS)
+    due_cards = stagger_and_cap_due_cards(due_cards, today, engine=engine, max_daily=get_max_daily_reviews())
     
     # Extract paths for AI auto-enhancer
     with engine.db.get_connection() as conn:
@@ -627,8 +633,8 @@ def process_spaced_review():
         
     logger.info(f"📋 Found {len(due_cards)} cards due for review today!")
     
-    # Apply Anti-Snowball Staggering & Capping (Max 7)
-    due_cards = stagger_and_cap_due_cards(due_cards, today, engine=None, max_daily=MAX_DAILY_REVIEWS)
+    # Apply Anti-Snowball Staggering & Capping (configurable via MAX_DAILY_REVIEWS)
+    due_cards = stagger_and_cap_due_cards(due_cards, today, engine=None, max_daily=get_max_daily_reviews())
     
     # Run the AI Enhancer
     enhance_due_cards(due_cards, all_files_with_paths)

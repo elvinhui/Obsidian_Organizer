@@ -185,16 +185,22 @@ def extract_and_save_open_questions(digest_text: str):
             except Exception as e:
                 logger.error(f"Failed to create {filename}: {e}")
 
-def generate_and_save_digest(days: int = 1) -> str | None:
-    """Main entry point: scan recent cards, generate digest, save to vault."""
-    logger.info(f"📰 Scanning skill cards from the last {days} day(s)...")
+def generate_and_save_digest(days: int = 1, weekly: bool | None = None) -> str | None:
+    """Main entry point: scan recent cards, generate digest, save to vault.
+
+    When weekly=True (or days >= 7 with weekly=None), writes 知识周报_YYYY-MM-DD.md
+    to distinguish from daily 知识日报_YYYY-MM-DD.md while keeping old callers compatible.
+    """
+    is_weekly = (days >= 7) if weekly is None else bool(weekly)
+    period_label = "周报" if is_weekly else "日报"
+    logger.info(f"📰 Scanning skill cards from the last {days} day(s) for 知识{period_label}...")
     cards = get_recent_skill_cards(days=days)
 
     if not cards:
         logger.info("No recent skill cards found. Skipping digest generation.")
         return None
 
-    logger.info(f"📚 Found {len(cards)} recent card(s). Generating digest...")
+    logger.info(f"📚 Found {len(cards)} recent card(s). Generating 知识{period_label}...")
     digest_content = generate_digest(cards)
 
     # Build final markdown
@@ -202,16 +208,20 @@ def generate_and_save_digest(days: int = 1) -> str | None:
     date_display = now.strftime("%Y-%m-%d")
     card_list = "\n".join([f"  - [[{c['filename'].replace('.md', '')}]]" for c in cards])
 
+    digest_type = "每周复盘" if is_weekly else "每日复盘"
+    digest_tags = "#周报 #AI生成 #知识复盘" if is_weekly else "#日报 #AI生成 #知识复盘"
+    period_desc = f"近 {days} 天" if is_weekly else "今日"
+
     header = f"""---
 创建时间: {now.strftime("%Y-%m-%d %H:%M")}
-类型: 每日复盘
-标签: #日报 #AI生成 #知识复盘
+类型: {digest_type}
+标签: {digest_tags}
 关联卡片:
 {card_list}
 ---
-# 📰 知识日报 — {date_display}
+# 📰 知识{period_label} — {date_display}
 
-> 今日共处理 **{len(cards)}** 张知识卡片，以下是 AI 生成的交叉分析与行动建议。
+> {period_desc}共处理 **{len(cards)}** 张知识卡片，以下是 AI 生成的交叉分析与行动建议。
 
 """
 
@@ -219,7 +229,7 @@ def generate_and_save_digest(days: int = 1) -> str | None:
 
     # Save
     os.makedirs(DIGEST_DIR, exist_ok=True)
-    filename = f"知识日报_{date_display}.md"
+    filename = f"知识周报_{date_display}.md" if is_weekly else f"知识日报_{date_display}.md"
     filepath = os.path.join(DIGEST_DIR, filename)
 
     with open(filepath, "w", encoding="utf-8") as f:
@@ -227,7 +237,7 @@ def generate_and_save_digest(days: int = 1) -> str | None:
         f.flush()
         os.fsync(f.fileno())
 
-    logger.info(f"✅ Daily digest saved and synced: {filepath}")
+    logger.info(f"✅ Digest saved and synced: {filepath}")
     
     # Automatically extract and save open questions
     try:

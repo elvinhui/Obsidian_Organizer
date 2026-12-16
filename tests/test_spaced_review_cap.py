@@ -4,10 +4,20 @@ import pytest
 from src.spaced_review import (
     MAX_DAILY_REVIEWS,
     calculate_card_priority,
+    get_max_daily_reviews,
     stagger_and_cap_due_cards,
     process_checklist_completions
 )
 from src.aura_memory.schema import MemoryRecord
+
+
+def test_max_daily_reviews_env_configurable(monkeypatch):
+    monkeypatch.delenv("MAX_DAILY_REVIEWS", raising=False)
+    assert get_max_daily_reviews() == 1
+    monkeypatch.setenv("MAX_DAILY_REVIEWS", "3")
+    assert get_max_daily_reviews() == 3
+    monkeypatch.setenv("MAX_DAILY_REVIEWS", "7")
+    assert get_max_daily_reviews() == 7
 
 def test_calculate_card_priority():
     # If-Then/Action card should have higher priority
