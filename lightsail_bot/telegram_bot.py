@@ -1401,7 +1401,8 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
     return None
 
 
-CARD_QUIZ_TIMEOUT_SECONDS = 5.0
+CARD_QUIZ_INDEX_TIMEOUT_SECONDS = 5.0
+CARD_QUIZ_GENERATE_TIMEOUT_SECONDS = 20.0
 _quiz_inflight_lock = threading.Lock()
 _quiz_inflight_chats: dict[int, threading.Event] = {}
 
@@ -1454,22 +1455,37 @@ def _gemini_generate_card_question(card_title: str, card_content: str) -> str:
     return (resp.text or "").strip().splitlines()[0].strip()
 
 
-def _resolve_or_create_card_quiz(
+def _generate_card_quiz_sync(
     card_id: str,
     card_title: str,
     cancel_event: threading.Event | None = None,
 ) -> dict | None:
-    """Lookup a linked open question via oq_index; if none exists, generate and persist a new one."""
-    from open_questions import create_question_for_card, pick_question_for_card
+    """Generate a new contextual open question via Gemini and persist it (aborts if cancel_event is set)."""
+    from open_questions import create_question_for_card
 
     if cancel_event is not None and cancel_event.is_set():
         return None
 
-    pick = pick_question_for_card(OBSIDIAN_BASE_PATH, card_title, habit_store)
-    if cancel_event is not None and cancel_event.is_set():
-        return None
-    if pick:
-        return pick
+    card_content = _read_card_content_fast(card_id, card_title)
+
+    # Call Gemini directly so failures propagate and are logged as reason=generate_failed
+    question_text = _gemini_generate_card_question(card_title, card_content)
+    if not question_text:
+        raise RuntimeError("empty question returned by Gemini")
+
+    return create_question_for_card(
+        OBSIDIAN_BASE_PATH,
+        card_title,
+        card_content,
+        store=habit_store,
+        generator_fn=lambda _t, _c: question_text,
+        cancel_event=cancel_event,
+    )
+
+
+def _persist_fallback_card_quiz_sync(card_id: str, card_title: str) -> dict | None:
+    """Persist a fast local fallback open question (no LLM call) so user replies archive properly."""
+    from open_questions import create_question_for_card
 
     card_content = _read_card_content_fast(card_id, card_title)
     return create_question_for_card(
@@ -1477,8 +1493,7 @@ def _resolve_or_create_card_quiz(
         card_title,
         card_content,
         store=habit_store,
-        generator_fn=_gemini_generate_card_question,
-        cancel_event=cancel_event,
+        generator_fn=None,
     )
 
 
@@ -1575,32 +1590,68 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             try:
                 await query.answer("💭 正在为你出题...")
                 card_id = data.split(":", 2)[2] if len(data.split(":", 2)) >= 3 else ""
-                if card_title:
-                    habit_store.mark_card_read(card_title, now=now_sg())
-                    from open_questions import format_open_question_html
+                if not card_title:
+                    await query.message.reply_text("⚠️ 无法识别卡片标题，未能出题。")
+                    return
+
+                habit_store.mark_card_read(card_title, now=now_sg())
+                from open_questions import format_open_question_html, pick_question_for_card
+
+                # Stage 1: Fast indexed lookup (5s timeout)
+                pick_data = None
+                lookup_reason = "无关联题"
+                try:
+                    pick_data = await asyncio.wait_for(
+                        asyncio.to_thread(pick_question_for_card, OBSIDIAN_BASE_PATH, card_title, habit_store),
+                        timeout=CARD_QUIZ_INDEX_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    lookup_reason = f"index_timeout (>{CARD_QUIZ_INDEX_TIMEOUT_SECONDS}s)"
+                    logger.warning(f"card:quiz index lookup timed out for {card_title!r}; proceeding to on-the-fly generation.")
+
+                # Stage 2: On-the-fly generation from card content (20s timeout) with placeholder notice
+                fallback_reason = None
+                if not pick_data:
+                    logger.info(f"card:quiz entering on-the-fly generation for {card_title!r} (reason={lookup_reason})")
+                    await query.message.reply_text("⏳ 正在按卡片内容出题…")
                     try:
                         pick_data = await asyncio.wait_for(
-                            asyncio.to_thread(_resolve_or_create_card_quiz, card_id, card_title, cancel_event),
-                            timeout=CARD_QUIZ_TIMEOUT_SECONDS,
+                            asyncio.to_thread(_generate_card_quiz_sync, card_id, card_title, cancel_event),
+                            timeout=CARD_QUIZ_GENERATE_TIMEOUT_SECONDS,
                         )
-                        if pick_data and not cancel_event.is_set():
-                            context.bot_data["oq_latest_pick"] = pick_data
-                            context.user_data["answering_oq"] = pick_data
-                            await query.message.reply_text(
-                                format_open_question_html(pick_data)
-                                + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
-                                reply_markup=build_oq_markup(),
-                                parse_mode="HTML",
-                            )
-                            return
                     except asyncio.TimeoutError:
                         cancel_event.set()
+                        fallback_reason = f"generate_timeout (>{CARD_QUIZ_GENERATE_TIMEOUT_SECONDS}s)"
                         logger.warning(
-                            f"card:quiz timed out after {CARD_QUIZ_TIMEOUT_SECONDS}s for {card_title!r}; marked abandoned and using fallback prompt."
+                            f"card:quiz fallback triggered for {card_title!r}: reason={fallback_reason}"
                         )
-                await query.message.reply_text(
-                    f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）"
-                )
+                    except Exception as gen_err:
+                        fallback_reason = f"generate_failed ({gen_err})"
+                        logger.warning(
+                            f"card:quiz fallback triggered for {card_title!r}: reason={fallback_reason}"
+                        )
+
+                # Stage 3: Fallback question MUST still be persisted to disk + set answering_oq
+                if not pick_data:
+                    if not fallback_reason:
+                        fallback_reason = lookup_reason
+                        logger.warning(
+                            f"card:quiz fallback triggered for {card_title!r}: reason={fallback_reason}"
+                        )
+                    pick_data = await asyncio.to_thread(_persist_fallback_card_quiz_sync, card_id, card_title)
+
+                if pick_data:
+                    context.bot_data["oq_latest_pick"] = pick_data
+                    context.user_data["answering_oq"] = pick_data
+                    await query.message.reply_text(
+                        format_open_question_html(pick_data)
+                        + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
+                        reply_markup=build_oq_markup(),
+                        parse_mode="HTML",
+                    )
+                    return
+
+                await query.message.reply_text(f"⚠️ 《{card_title}》出题失败，请稍后重试。")
             finally:
                 _release_quiz_slot(chat_id, cancel_event)
             return
