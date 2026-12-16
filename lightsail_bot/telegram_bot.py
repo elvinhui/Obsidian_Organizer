@@ -1670,9 +1670,9 @@ def main() -> None:
             name="shift_habit_push",
         )
 
-        # v2: Weekly summary + rclone habit sync (Sunday, default 20:00 Asia/Singapore)
+        # v2: Weekly summary + rclone habit sync (Sunday, default 16:00 Asia/Singapore)
         # Note: python-telegram-bot v20+ uses days=(0,) for Sunday.
-        w_hour, w_min = _parse_hhmm(os.getenv("WEEKLY_SUMMARY_TIME", "20:00"), fallback=(20, 0))
+        w_hour, w_min = _parse_hhmm(os.getenv("WEEKLY_SUMMARY_TIME", "16:00"), fallback=(16, 0))
         weekly_time = datetime.time(hour=w_hour, minute=w_min, tzinfo=SG_TZ)
         application.job_queue.run_daily(
             weekly_summary_job,

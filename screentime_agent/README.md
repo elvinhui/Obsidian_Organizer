@@ -20,11 +20,14 @@
 3. 安装 **Gradle 8.7+**（或任一有 Gradle 的环境执行 `gradle wrapper` 生成 `gradlew`）。
 
 ### 2. 构建 APK
-在 `screentime_agent/` 目录下运行：
+在 `screentime_agent/` 目录下运行（仓库已自带 Gradle Wrapper，无需单独安装 Gradle）：
 
 - **方式 A（推荐，最省事，自带 debug 签名直接可装）**：
   ```bash
-  gradle assembleDebug
+  # Windows
+  .\gradlew.bat assembleDebug
+  # Linux / macOS
+  ./gradlew assembleDebug
   ```
   产物路径：`screentime_agent/app/build/outputs/apk/debug/app-debug.apk`
 
@@ -33,7 +36,7 @@
   # 1. 生成一次性自签名密钥（不要提交到 git！）
   keytool -genkey -v -keystore my-release.jks -alias screentime -keyalg RSA -keysize 2048 -validity 10000
   # 2. 构建未签名 release APK
-  gradle assembleRelease
+  ./gradlew assembleRelease
   # 3. 对齐并签名
   zipalign -v -p 4 app/build/outputs/apk/release/app-release-unsigned.apk app-aligned.apk
   apksigner sign --ks my-release.jks --out screentime-agent-release.apk app-aligned.apk

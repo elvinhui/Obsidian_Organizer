@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.obsidian.screentime"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.obsidian.screentime"
