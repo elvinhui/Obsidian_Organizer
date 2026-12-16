@@ -12,11 +12,14 @@ from shift_schedule import (
     DEFAULT_PUSH_TIME_BY_SHIFT,
     VALID_SHIFTS,
     build_daily_card_text,
+    is_mainline_stale,
     load_mainline,
     load_shift_config,
     normalize_shift,
     resolve_shift_for_date,
+    save_mainline,
     should_send_daily_push,
+    touch_mainline,
 )
 
 
@@ -154,7 +157,7 @@ def test_mainline_load_and_fallback_and_reduced_notice(tmp_path):
         encoding="utf-8",
     )
     ml = load_mainline(str(valid_file))
-    assert ml == {"title": "CCNA 第 3 课", "url": "https://example.com/3"}
+    assert ml == {"title": "CCNA 第 3 课", "url": "https://example.com/3", "updated_at": ""}
 
     card_with_ml = build_daily_card_text("late", ml, reduced_notice=True)
     assert "🌅 今天就两件小事（晚班版）" in card_with_ml
@@ -187,3 +190,30 @@ def test_load_shift_config_missing_and_legacy_night_file(tmp_path):
     assert loaded["default_shift"] == "late"
     assert loaded["dates"]["2026-12-16"] == "late"
     assert loaded["push_time_by_shift"]["late"] == "16:30"
+
+
+def test_mainline_save_touch_and_14_day_stale_fallback(tmp_path):
+    ml_path = str(tmp_path / "mainline.json")
+    t0 = datetime.datetime(2026, 12, 1, 10, 0, tzinfo=SG_TZ)
+    saved = save_mainline("AWS SAA 第 10 节", url="https://example.com/10", now=t0, path=ml_path)
+    assert saved["title"] == "AWS SAA 第 10 节"
+    assert saved["updated_at"].startswith("2026-12-01")
+
+    # Day 14 -> still fresh
+    t14 = t0 + datetime.timedelta(days=14)
+    assert is_mainline_stale(saved, now=t14) is False
+    card_fresh = build_daily_card_text("early", saved, now=t14)
+    assert "AWS SAA 第 10 节" in card_fresh
+
+    # Day 15 (> 14 days) -> stale, falls back to generic prompt without old title
+    t15 = t0 + datetime.timedelta(days=14, minutes=1)
+    assert is_mainline_stale(saved, now=t15) is True
+    card_stale = build_daily_card_text("early", saved, now=t15)
+    assert "1. 主线 5 分钟：打开课程，继续下一节" in card_stale
+    assert "AWS SAA 第 10 节" not in card_stale
+
+    # Touching ("✅ 主线没变") refreshes updated_at -> fresh again
+    touched = touch_mainline(now=t15, path=ml_path)
+    assert touched is not None
+    assert is_mainline_stale(touched, now=t15) is False
+    assert "AWS SAA 第 10 节" in build_daily_card_text("early", touched, now=t15)

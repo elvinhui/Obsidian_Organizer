@@ -42,7 +42,9 @@ from shift_schedule import (
     load_mainline,
     load_shift_config,
     resolve_shift_for_date,
+    save_mainline,
     should_send_daily_push,
+    touch_mainline,
 )
 from screentime_store import CATEGORY_LABELS, ScreenTimeStore
 
@@ -739,6 +741,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text.startswith("[UsageStats]"):
         await handle_usage_stats(update, context)
         return
+
+    if context.user_data.pop("editing_mainline", False):
+        saved = _save_mainline_from_text(text)
+        updated_date = saved["updated_at"][:10]
+        await update.message.reply_text(
+            f"✅ 主线已更新为：{saved['title']}" + (f"\n🔗 {saved['url']}" if saved.get("url") else "") + f"\n🕒 更新日期：{updated_date}",
+            disable_web_page_preview=True,
+        )
+        return
         
     oq_pick = context.user_data.get('answering_oq')
     if oq_pick:
@@ -797,6 +808,65 @@ def _render_today_card(date_str: str, include_statuses: bool = False) -> tuple[s
     statuses = habit_store.get_day_statuses(date_str) if include_statuses else None
     text = build_daily_card_text(shift_type, mainline, statuses=statuses)
     return text, build_daily_card_markup()
+
+
+def _save_mainline_from_text(raw_text: str) -> dict[str, str]:
+    """Parse '<title> [optional_url]' and save to mainline.json with updated_at."""
+    cleaned = raw_text.strip()
+    url_match = re.search(r"(https?://\S+)$", cleaned)
+    if url_match:
+        url = url_match.group(1).strip()
+        title = cleaned[: url_match.start()].strip()
+        return save_mainline(title=title, url=url, now=now_sg())
+    return save_mainline(title=cleaned, url=None, now=now_sg())
+
+
+async def mainline_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """View or update current learning mainline: /mainline [new title [url]]."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    raw_args = " ".join(context.args).strip() if context.args else ""
+    if not raw_args:
+        ml = load_mainline()
+        if not ml:
+            await update.message.reply_text("当前未设置主线。\n用法：/mainline <当前课程标题>")
+            return
+        updated = (ml.get("updated_at") or "")[:10] or "未记录"
+        lines = [f"🎯 当前主线：{ml.get('title') or '（无标题）'}"]
+        if ml.get("url"):
+            lines.append(f"🔗 链接：{ml['url']}")
+        lines.append(f"🕒 更新日期：{updated}")
+        lines.append("\n更新用法：/mainline <新标题>")
+        await update.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+        return
+
+    saved = _save_mainline_from_text(raw_args)
+    updated_date = saved["updated_at"][:10]
+    await update.message.reply_text(
+        f"✅ 主线已更新：{saved['title']}" + (f"\n🔗 {saved['url']}" if saved.get("url") else "") + f"\n🕒 更新日期：{updated_date}",
+        disable_web_page_preview=True,
+    )
+
+
+async def mainline_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle weekly summary mainline buttons: mainline:keep / mainline:edit."""
+    query = update.callback_query
+    data = query.data or ""
+    if data == "mainline:keep":
+        touched = touch_mainline(now=now_sg())
+        if touched:
+            await query.answer(f"✅ 已确认主线没变（已刷新至 {touched['updated_at'][:10]}）")
+        else:
+            await query.answer("当前未设置主线，可用 /mainline <标题> 设置")
+        return
+
+    if data == "mainline:edit":
+        await query.answer()
+        context.user_data["editing_mainline"] = True
+        await query.message.reply_text("✏️ 请直接发送新的主线标题（可附带链接，下一条消息将自动写入 mainline.json）：")
+        return
+
+    await query.answer()
 
 
 async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1580,7 +1650,16 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     elif cadence["mode"] == "alternate":
         lines.append("• 推送节奏：当前为隔天推（周一/三/五），发 /daily 恢复每天，发 /pause 暂停")
 
-    reply_markup = None
+    ml = load_mainline()
+    ml_title = (ml.get("title") if ml else "") or "未设置"
+    lines.append(f"• 当前主线：{ml_title}")
+
+    mainline_buttons_row = [
+        InlineKeyboardButton("✅ 主线没变", callback_data="mainline:keep"),
+        InlineKeyboardButton("✏️ 更新主线", callback_data="mainline:edit"),
+    ]
+
+    button_rows = []
     parse_mode = None
     try:
         from open_questions import format_open_question_html, pick_random_unanswered_question
@@ -1594,13 +1673,20 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
             import html as _html
             escaped_header = "\n".join(_html.escape(ln) for ln in lines)
             message_text = f"{escaped_header}\n\n{format_open_question_html(pick_data)}"
-            reply_markup = build_oq_markup()
+            button_rows.append([
+                InlineKeyboardButton("✍️ 回答（3 句话）", callback_data="answer_oq"),
+                InlineKeyboardButton("⏭ 换一题", callback_data="oq:next"),
+                InlineKeyboardButton("🙈 这题跳过", callback_data="oq:skip"),
+            ])
             parse_mode = "HTML"
         else:
             message_text = "\n".join(lines)
     except Exception as e:
         logger.error(f"Failed to attach weekly open question: {e}")
         message_text = "\n".join(lines)
+
+    button_rows.append(mainline_buttons_row)
+    reply_markup = InlineKeyboardMarkup(button_rows)
 
     for chat_id in users:
         try:
@@ -1638,6 +1724,7 @@ def main() -> None:
     application.add_handler(CommandHandler("today", today_command))
     application.add_handler(CommandHandler("shift", shift_command))
     application.add_handler(CommandHandler("week", week_command))
+    application.add_handler(CommandHandler("mainline", mainline_command))
     application.add_handler(CommandHandler("daily", daily_command))
     application.add_handler(CommandHandler("pause", pause_command))
     application.add_handler(CommandHandler("habits", habits_command))
@@ -1659,6 +1746,7 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^(habit2:|habit_done:)"))
     application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^(answer_oq|oq:)"))
     application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
+    application.add_handler(CallbackQueryHandler(mainline_callback_handler, pattern="^mainline:"))
 
     # Scheduled Pushes (Asia/Singapore, UTC+8)
     if application.job_queue:

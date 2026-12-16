@@ -87,7 +87,7 @@ def load_shift_config(path: str | None = None) -> dict[str, Any]:
 
 
 def load_mainline(path: str | None = None) -> dict[str, str] | None:
-    """Load mainline.json ({title, url}). Returns None if missing, empty, or invalid."""
+    """Load mainline.json ({title, url, updated_at}). Returns None if missing, empty, or invalid."""
     target = path or DEFAULT_MAINLINE_PATH
     if not os.path.exists(target):
         return None
@@ -98,12 +98,74 @@ def load_mainline(path: str | None = None) -> dict[str, str] | None:
             return None
         title = str(raw.get("title") or "").strip()
         url = str(raw.get("url") or "").strip()
+        updated_at = str(raw.get("updated_at") or "").strip()
         if not title and not url:
             return None
-        return {"title": title, "url": url}
+        return {"title": title, "url": url, "updated_at": updated_at}
     except Exception as e:
         logger.warning(f"Failed to load mainline config from {target}: {e}")
         return None
+
+
+def save_mainline(
+    title: str,
+    url: str | None = None,
+    now: datetime.datetime | None = None,
+    path: str | None = None,
+) -> dict[str, str]:
+    """Write mainline.json with updated_at timestamp (preserving existing url if url is None)."""
+    target = path or DEFAULT_MAINLINE_PATH
+    existing = load_mainline(target) or {}
+    final_url = existing.get("url", "") if url is None else url.strip()
+    ts = (now.astimezone(SG_TZ) if now is not None else now_sg()).isoformat()
+    payload = {
+        "title": title.strip(),
+        "url": final_url,
+        "updated_at": ts,
+    }
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return payload
+
+
+def touch_mainline(
+    now: datetime.datetime | None = None,
+    path: str | None = None,
+) -> dict[str, str] | None:
+    """Refresh updated_at in mainline.json without changing title/url."""
+    existing = load_mainline(path)
+    if not existing:
+        return None
+    return save_mainline(
+        title=existing.get("title", ""),
+        url=existing.get("url", ""),
+        now=now,
+        path=path,
+    )
+
+
+def is_mainline_stale(
+    mainline: dict[str, str] | None,
+    now: datetime.datetime | None = None,
+    max_age_days: int = 14,
+) -> bool:
+    """Return True if mainline has updated_at older than max_age_days (> 14 days)."""
+    if not mainline:
+        return False
+    raw_ts = (mainline.get("updated_at") or "").strip()
+    if not raw_ts:
+        return False
+    try:
+        updated_dt = datetime.datetime.fromisoformat(raw_ts)
+        if updated_dt.tzinfo is None:
+            updated_dt = updated_dt.replace(tzinfo=SG_TZ)
+        current = now.astimezone(SG_TZ) if now is not None else now_sg()
+        return (current - updated_dt) > datetime.timedelta(days=max_age_days)
+    except Exception:
+        return False
 
 
 def resolve_shift_for_date(
@@ -186,11 +248,14 @@ def build_daily_card_text(
     mainline: dict[str, str] | None = None,
     statuses: dict[str, str | None] | None = None,
     reduced_notice: bool = False,
+    now: datetime.datetime | None = None,
 ) -> str:
     """Build the v2 single daily habit card message (content-first, no task-name nagging)."""
     norm_shift = normalize_shift(shift_type) or DEFAULT_SHIFT
     label = SHIFT_LABELS.get(norm_shift, SHIFT_LABELS[DEFAULT_SHIFT])
-    if mainline and (mainline.get("title") or mainline.get("url")):
+    if is_mainline_stale(mainline, now=now, max_age_days=14):
+        mainline_line = "1. 主线 5 分钟：打开课程，继续下一节"
+    elif mainline and (mainline.get("title") or mainline.get("url")):
         parts = [p for p in (mainline.get("title", "").strip(), mainline.get("url", "").strip()) if p]
         mainline_line = f"1. 主线 5 分钟：{' '.join(parts)}"
     else:
