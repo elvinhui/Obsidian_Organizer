@@ -210,8 +210,16 @@ def create_question_for_card(
     card_content: str,
     store: Any = None,
     generator_fn: Optional[Callable[[str, str], str]] = None,
-) -> dict[str, Any]:
-    """Generate a new contextual open question for `card_title`, save to vault, and update oq_index."""
+    cancel_event: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Generate a new contextual open question for `card_title`, save to vault, and update oq_index.
+
+    If `cancel_event` is set before disk write (e.g. caller timed out), aborts cleanly without
+    writing an orphan markdown file or updating oq_index.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
     clean_title = (card_title or "未命名卡片").strip()
     excerpt = _extract_card_excerpt(card_content) or f"围绕《{clean_title}》的核心概念与行动准则。"
 
@@ -221,6 +229,11 @@ def create_question_for_card(
             question_text = (generator_fn(clean_title, card_content[:2500]) or "").strip()
         except Exception as e:
             logger.warning(f"Custom question generator failed for {clean_title}: {e}")
+
+    # Re-check cancellation right before touching disk so timed-out threads never leave orphan files
+    if cancel_event is not None and cancel_event.is_set():
+        logger.info(f"Aborted writing orphan question for {clean_title!r} (task cancelled/timed out).")
+        return None
 
     if not question_text:
         question_text = (

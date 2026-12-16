@@ -1402,6 +1402,24 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
 
 
 CARD_QUIZ_TIMEOUT_SECONDS = 5.0
+_quiz_inflight_lock = threading.Lock()
+_quiz_inflight_chats: dict[int, threading.Event] = {}
+
+
+def _try_acquire_quiz_slot(chat_id: int) -> threading.Event | None:
+    """Single-flight guard per chat: returns a new cancel_event if acquired, None if already in flight."""
+    with _quiz_inflight_lock:
+        if chat_id in _quiz_inflight_chats:
+            return None
+        ev = threading.Event()
+        _quiz_inflight_chats[chat_id] = ev
+        return ev
+
+
+def _release_quiz_slot(chat_id: int, ev: threading.Event) -> None:
+    with _quiz_inflight_lock:
+        if _quiz_inflight_chats.get(chat_id) is ev:
+            del _quiz_inflight_chats[chat_id]
 
 
 def _read_card_content_fast(card_id: str, card_title: str) -> str:
@@ -1436,11 +1454,20 @@ def _gemini_generate_card_question(card_title: str, card_content: str) -> str:
     return (resp.text or "").strip().splitlines()[0].strip()
 
 
-def _resolve_or_create_card_quiz(card_id: str, card_title: str) -> dict:
+def _resolve_or_create_card_quiz(
+    card_id: str,
+    card_title: str,
+    cancel_event: threading.Event | None = None,
+) -> dict | None:
     """Lookup a linked open question via oq_index; if none exists, generate and persist a new one."""
     from open_questions import create_question_for_card, pick_question_for_card
 
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
     pick = pick_question_for_card(OBSIDIAN_BASE_PATH, card_title, habit_store)
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     if pick:
         return pick
 
@@ -1451,6 +1478,7 @@ def _resolve_or_create_card_quiz(card_id: str, card_title: str) -> dict:
         card_content,
         store=habit_store,
         generator_fn=_gemini_generate_card_question,
+        cancel_event=cancel_event,
     )
 
 
@@ -1537,33 +1565,44 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         if data.startswith("card:quiz:"):
-            await query.answer("💭 正在为你出题...")
-            card_id = data.split(":", 2)[2] if len(data.split(":", 2)) >= 3 else ""
-            if card_title:
-                habit_store.mark_card_read(card_title, now=now_sg())
-                from open_questions import format_open_question_html
-                try:
-                    pick_data = await asyncio.wait_for(
-                        asyncio.to_thread(_resolve_or_create_card_quiz, card_id, card_title),
-                        timeout=CARD_QUIZ_TIMEOUT_SECONDS,
-                    )
-                    if pick_data:
-                        context.bot_data["oq_latest_pick"] = pick_data
-                        context.user_data["answering_oq"] = pick_data
-                        await query.message.reply_text(
-                            format_open_question_html(pick_data)
-                            + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
-                            reply_markup=build_oq_markup(),
-                            parse_mode="HTML",
+            chat_id = update.effective_chat.id if update.effective_chat else 0
+            cancel_event = _try_acquire_quiz_slot(chat_id)
+            if cancel_event is None:
+                logger.info(f"card:quiz single-flight rejected duplicate click for chat_id={chat_id}")
+                await query.answer("⏳ 正在出题中，请稍候…")
+                return
+
+            try:
+                await query.answer("💭 正在为你出题...")
+                card_id = data.split(":", 2)[2] if len(data.split(":", 2)) >= 3 else ""
+                if card_title:
+                    habit_store.mark_card_read(card_title, now=now_sg())
+                    from open_questions import format_open_question_html
+                    try:
+                        pick_data = await asyncio.wait_for(
+                            asyncio.to_thread(_resolve_or_create_card_quiz, card_id, card_title, cancel_event),
+                            timeout=CARD_QUIZ_TIMEOUT_SECONDS,
                         )
-                        return
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        f"card:quiz timed out after {CARD_QUIZ_TIMEOUT_SECONDS}s for {card_title!r}; using fallback prompt."
-                    )
-            await query.message.reply_text(
-                f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）"
-            )
+                        if pick_data and not cancel_event.is_set():
+                            context.bot_data["oq_latest_pick"] = pick_data
+                            context.user_data["answering_oq"] = pick_data
+                            await query.message.reply_text(
+                                format_open_question_html(pick_data)
+                                + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
+                                reply_markup=build_oq_markup(),
+                                parse_mode="HTML",
+                            )
+                            return
+                    except asyncio.TimeoutError:
+                        cancel_event.set()
+                        logger.warning(
+                            f"card:quiz timed out after {CARD_QUIZ_TIMEOUT_SECONDS}s for {card_title!r}; marked abandoned and using fallback prompt."
+                        )
+                await query.message.reply_text(
+                    f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）"
+                )
+            finally:
+                _release_quiz_slot(chat_id, cancel_event)
             return
 
         logger.warning(f"card_callback_handler received unhandled callback data: {data!r}")
@@ -1903,6 +1942,16 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Failed to send weekly summary to {chat_id}: {e}")
 
 
+async def oq_index_refresh_job(context: ContextTypes.DEFAULT_TYPE):
+    """Incremental mtime-based refresh of habit.db oq_index every 6 hours (runs in worker thread, non-blocking)."""
+    try:
+        from open_questions import sync_oq_index
+        stats = await asyncio.to_thread(sync_oq_index, OBSIDIAN_BASE_PATH, habit_store)
+        logger.info(f"📚 Scheduled 6h oq_index incremental refresh done: {stats}")
+    except Exception as e:
+        logger.warning(f"Scheduled oq_index refresh failed (non-fatal): {e}")
+
+
 def main() -> None:
     """Start the bot."""
     # Start background HTTP server for mobile screen time agent (bind 127.0.0.1 by default behind HTTPS reverse proxy)
@@ -1972,6 +2021,15 @@ def main() -> None:
             first=10,
             name="shift_habit_push",
         )
+
+        # Incremental oq_index refresh every 6 hours (startup warm-up already runs once at boot)
+        application.job_queue.run_repeating(
+            oq_index_refresh_job,
+            interval=6 * 3600,
+            first=6 * 3600,
+            name="oq_index_refresh",
+        )
+        logger.info("Scheduled oq_index_refresh every 6 hours.")
 
         # v2: Weekly summary + rclone habit sync (Sunday, default 16:00 Asia/Singapore)
         # Note: python-telegram-bot v20+ uses days=(0,) for Sunday.
