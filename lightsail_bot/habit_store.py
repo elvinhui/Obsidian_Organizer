@@ -9,6 +9,7 @@ Iron rules (v2):
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import sqlite3
 from typing import Any
@@ -136,6 +137,14 @@ class HabitStore:
                 CREATE TABLE IF NOT EXISTS card_reads (
                     card_title TEXT PRIMARY KEY,
                     read_at    TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS oq_index (
+                    filename     TEXT PRIMARY KEY,
+                    filepath     TEXT NOT NULL,
+                    source_cards TEXT NOT NULL DEFAULT '[]',
+                    status       TEXT NOT NULL DEFAULT '',
+                    mtime        REAL NOT NULL DEFAULT 0,
+                    updated_at   TEXT NOT NULL
                 );
                 """
             )
@@ -421,6 +430,104 @@ class HabitStore:
                 (clean,),
             ).fetchone()
         return row is not None
+
+    # -----------------------------------------------------------------------
+    # Open Questions local index (avoids scanning 160+ FUSE files on click)
+    # -----------------------------------------------------------------------
+    def get_oq_index_map(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT filename, filepath, source_cards, status, mtime FROM oq_index"
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                cards = json.loads(r["source_cards"] or "[]")
+                if not isinstance(cards, list):
+                    cards = []
+            except Exception:
+                cards = []
+            result[r["filename"]] = {
+                "filename": r["filename"],
+                "filepath": r["filepath"],
+                "source_cards": cards,
+                "status": r["status"] or "",
+                "mtime": float(r["mtime"] or 0.0),
+            }
+        return result
+
+    def upsert_oq_index(
+        self,
+        filename: str,
+        filepath: str,
+        source_cards: list[str],
+        status: str,
+        mtime: float,
+    ) -> None:
+        now_iso = now_sg().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO oq_index (filename, filepath, source_cards, status, mtime, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(filename) DO UPDATE SET
+                    filepath = excluded.filepath,
+                    source_cards = excluded.source_cards,
+                    status = excluded.status,
+                    mtime = excluded.mtime,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    filename,
+                    filepath,
+                    json.dumps(list(source_cards), ensure_ascii=False),
+                    status,
+                    float(mtime),
+                    now_iso,
+                ),
+            )
+
+    def delete_oq_index_missing(self, existing_filenames: set[str]) -> int:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT filename FROM oq_index").fetchall()
+            stale = [r["filename"] for r in rows if r["filename"] not in existing_filenames]
+            for fn in stale:
+                conn.execute("DELETE FROM oq_index WHERE filename = ?", (fn,))
+        return len(stale)
+
+    def update_oq_index_status(self, filename: str, status: str) -> None:
+        now_iso = now_sg().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE oq_index SET status = ?, updated_at = ? WHERE filename = ?",
+                (status, now_iso, filename),
+            )
+
+    def query_oq_candidates(
+        self,
+        card_titles: set[str] | None = None,
+        exclude_filename: str | None = None,
+        require_linked: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query open questions with status='持续迭代' from local index (zero FUSE reads)."""
+        idx = self.get_oq_index_map()
+        matches: list[dict[str, Any]] = []
+        for fn, entry in idx.items():
+            if exclude_filename and fn == exclude_filename:
+                continue
+            if entry["status"] != "持续迭代":
+                continue
+            linked = entry["source_cards"]
+            if require_linked:
+                if not linked:
+                    continue
+                if card_titles is not None and not any(c in card_titles for c in linked):
+                    continue
+            else:
+                if card_titles is not None and linked and not any(c in card_titles for c in linked):
+                    continue
+            matches.append(entry)
+        return matches
 
     def get_cadence_state(self) -> dict[str, Any]:
         """Return current push cadence state ({mode, updated_at, reduced_notice_pending})."""

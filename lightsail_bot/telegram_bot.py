@@ -819,7 +819,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("⏳ 正在将您的回答归档到知识库...")
         try:
             from open_questions import save_answer
-            success = await asyncio.to_thread(save_answer, oq_pick, text)
+            success = await asyncio.to_thread(save_answer, oq_pick, text, habit_store)
             if success:
                 await update.message.reply_text("✅ 回答已记录，该笔记状态已更新为「已回答」。")
                 context.user_data.pop('answering_oq', None)
@@ -1148,7 +1148,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if oq_pick:
             await update.message.reply_text(f"🎙️ 听写完成：\n{transcript}\n\n⏳ 正在将您的语音回答归档到知识库...")
             from open_questions import save_answer
-            success = await asyncio.to_thread(save_answer, oq_pick, transcript)
+            success = await asyncio.to_thread(save_answer, oq_pick, transcript, habit_store)
             if success:
                 await update.message.reply_text("✅ 语音回答已记录，该笔记状态已更新为「已回答」。")
                 context.user_data.pop("answering_oq", None)
@@ -1401,6 +1401,59 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
     return None
 
 
+CARD_QUIZ_TIMEOUT_SECONDS = 5.0
+
+
+def _read_card_content_fast(card_id: str, card_title: str) -> str:
+    """Read card markdown content locally (recorded path first, then title fallback) for on-the-fly quiz generation."""
+    candidates: list[str] = []
+    rec = _lookup_pushed_card_path(card_id)
+    if rec:
+        candidates.append(rec)
+    if card_title:
+        fb = os.path.join(OBSIDIAN_BASE_PATH, "05 技能库", f"{card_title}.md")
+        if fb not in candidates:
+            candidates.append(fb)
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    return f.read(4000)
+            except Exception as e:
+                logger.debug(f"Could not read card file {path}: {e}")
+    return ""
+
+
+def _gemini_generate_card_question(card_title: str, card_content: str) -> str:
+    """Generate a single concise, scenario-based open question from card content."""
+    prompt = (
+        f"你是一位精炼的个人知识管理教练。请仅根据下面这张知识卡片，提出 1 道具体、场景化的开放性思考题"
+        f"（不超过 60 字，不要带编号或前缀，直接输出问题本身）：\n\n"
+        f"卡片标题：《{card_title}》\n"
+        f"卡片内容：\n{card_content[:1500]}"
+    )
+    resp = client.models.generate_content(model="gemini-3.5-flash", contents=prompt)
+    return (resp.text or "").strip().splitlines()[0].strip()
+
+
+def _resolve_or_create_card_quiz(card_id: str, card_title: str) -> dict:
+    """Lookup a linked open question via oq_index; if none exists, generate and persist a new one."""
+    from open_questions import create_question_for_card, pick_question_for_card
+
+    pick = pick_question_for_card(OBSIDIAN_BASE_PATH, card_title, habit_store)
+    if pick:
+        return pick
+
+    card_content = _read_card_content_fast(card_id, card_title)
+    return create_question_for_card(
+        OBSIDIAN_BASE_PATH,
+        card_title,
+        card_content,
+        store=habit_store,
+        generator_fn=_gemini_generate_card_question,
+    )
+
+
 @require_authorized
 async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles clicks on pushed card inline buttons: card:read:, card:full:, card:quiz:."""
@@ -1485,22 +1538,29 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data.startswith("card:quiz:"):
             await query.answer("💭 正在为你出题...")
+            card_id = data.split(":", 2)[2] if len(data.split(":", 2)) >= 3 else ""
             if card_title:
                 habit_store.mark_card_read(card_title, now=now_sg())
-                from open_questions import format_open_question_html, pick_random_unanswered_question
-                pick_data = await asyncio.to_thread(
-                    pick_random_unanswered_question,
-                    OBSIDIAN_BASE_PATH,
-                    {card_title},
-                )
-                if pick_data:
-                    context.bot_data["oq_latest_pick"] = pick_data
-                    await query.message.reply_text(
-                        format_open_question_html(pick_data),
-                        reply_markup=build_oq_markup(),
-                        parse_mode="HTML",
+                from open_questions import format_open_question_html
+                try:
+                    pick_data = await asyncio.wait_for(
+                        asyncio.to_thread(_resolve_or_create_card_quiz, card_id, card_title),
+                        timeout=CARD_QUIZ_TIMEOUT_SECONDS,
                     )
-                    return
+                    if pick_data:
+                        context.bot_data["oq_latest_pick"] = pick_data
+                        context.user_data["answering_oq"] = pick_data
+                        await query.message.reply_text(
+                            format_open_question_html(pick_data)
+                            + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
+                            reply_markup=build_oq_markup(),
+                            parse_mode="HTML",
+                        )
+                        return
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        f"card:quiz timed out after {CARD_QUIZ_TIMEOUT_SECONDS}s for {card_title!r}; using fallback prompt."
+                    )
             await query.message.reply_text(
                 f"💭 围绕《{card_title or '这张卡片'}》：你会把它用在最近哪一个具体场景里？（直接回复或语音说说）"
             )
@@ -1539,7 +1599,7 @@ async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.answer("题目已过期")
             return
         from open_questions import skip_question
-        ok = await asyncio.to_thread(skip_question, pick_data)
+        ok = await asyncio.to_thread(skip_question, pick_data, habit_store)
         if ok:
             await query.answer("🙈 已跳过该题，后续不再抽到")
             try:
@@ -1561,6 +1621,7 @@ async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             OBSIDIAN_BASE_PATH,
             read_titles,
             exclude_fn,
+            habit_store,
         )
         if not new_pick:
             await query.message.reply_text("🎉 没有更多可抽取的已读卡片思考题啦！")
@@ -1662,6 +1723,8 @@ async def open_question_job(context: ContextTypes.DEFAULT_TYPE):
             pick_random_unanswered_question,
             OBSIDIAN_BASE_PATH,
             read_titles,
+            None,
+            habit_store,
         )
         
         if not pick_data:
@@ -1806,7 +1869,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
 
         read_titles = habit_store.get_read_card_titles()
         pick_data = await asyncio.to_thread(
-            pick_random_unanswered_question, OBSIDIAN_BASE_PATH, read_titles
+            pick_random_unanswered_question, OBSIDIAN_BASE_PATH, read_titles, None, habit_store
         )
         if pick_data:
             context.bot_data["oq_latest_pick"] = pick_data
@@ -1854,6 +1917,17 @@ def main() -> None:
             logger.error(f"Failed to start background HTTP server: {e}")
             
     threading.Thread(target=start_http_server, daemon=True).start()
+
+    # Warm up local oq_index in background so first card:quiz click is instant
+    def warm_oq_index():
+        try:
+            from open_questions import sync_oq_index
+            stats = sync_oq_index(OBSIDIAN_BASE_PATH, habit_store)
+            logger.info(f"📚 Warmed up oq_index: {stats}")
+        except Exception as e:
+            logger.warning(f"oq_index warm-up failed (non-fatal): {e}")
+
+    threading.Thread(target=warm_oq_index, daemon=True).start()
 
     # Create the Application and pass it your bot's token.
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()

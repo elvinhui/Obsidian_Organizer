@@ -594,3 +594,19 @@ Furthermore, the error notification sent to Telegram displays garbled mojibake t
 1. **Persistence & Sync Gate (`verify_card_persisted`)**: `notify_new_card` and `notify_cards_batch` now verify the file exists and is non-empty on disk (and verify `rclone lsf` when `VERIFY_CARD_SYNC_BEFORE_PUSH=true` on `/mnt/gdrive/`) before sending, and only write `pushed_cards` after a successful push.
 2. **Test Isolation**: Suppressed `notify_new_card_async` under `PYTEST_CURRENT_TEST` and added an `autouse` fixture in `tests/conftest.py` setting `PUSH_NEW_CARD=false` by default; cleaned the 4 pytest temp rows from `src/aura_memory/aura_memory.db`.
 3. **Real Path Lookup (`card_id -> raw_path`)**: Added `card_id`, `title`, and `raw_path` columns to `pushed_cards`; `card_callback_handler` (`card:full:`) now looks up the recorded real path first and falls back to title-based path construction only when no recorded path is found.
+
+---
+
+## 30. `card:quiz:` Hanging for Minutes on Full FUSE Directory Scan (160+ Open Questions)
+
+### 🔴 Symptom
+Clicking the `💭 出道题考我` (`card:quiz:`) inline button caused the bot to hang for several minutes before timing out or replying, because `pick_random_unanswered_question()` opened and read every single `.md` file (163+ files) inside `/mnt/gdrive/.../03 资产库_Areas/开放性思考/` on every click over Google Drive FUSE.
+
+### 🔍 Root Cause
+1. No local metadata index existed for open-question files, so every button click triggered an O(N) FUSE file-read loop over the cloud mount.
+2. `card:quiz:` had no wall-clock timeout and could match unlinked legacy questions instead of generating a contextual question for the clicked card.
+
+### 🟩 Verified Solution
+1. **Local SQLite Index (`oq_index` in `habit.db`)**: Added `oq_index(filename, filepath, source_cards, status, mtime, updated_at)` and `sync_oq_index()` which skips `open()` for all unchanged files (`mtime` match), plus background warm-up on bot startup. Clicking `card:quiz:` queries SQLite and reads only the single matched file.
+2. **Strict 5-Second Timeout**: Wrapped `card:quiz:` resolution in `asyncio.wait_for(..., timeout=5.0)` with an immediate fallback prompt on timeout.
+3. **Linked-Only + On-the-Fly Generation**: `pick_question_for_card()` ignores unlinked legacy questions; when no question is linked to the clicked card, `create_question_for_card()` generates a contextual question with source excerpt, writes it to `03 资产库_Areas/开放性思考/`, updates `oq_index`, and sets `answering_oq` so a voice or text reply archives directly.
