@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import tempfile
 import time
 import shutil
 import subprocess
@@ -98,6 +99,26 @@ CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
 
 # Local SQLite store for v2 habit check-ins (no rclone on callback path)
 habit_store = HabitStore()
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parse boolean environment flag (1/true/yes)."""
+    val = os.getenv(name)
+    if val is None or not val.strip():
+        return default
+    return val.strip().lower() in ("1", "true", "yes")
+
+
+def _parse_hhmm(time_str: str, fallback: tuple[int, int] = (20, 0)) -> tuple[int, int]:
+    """Parse 'HH:MM' into (hour, minute) with safe fallback."""
+    try:
+        parts = (time_str or "").strip().split(":")
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h, m
+    except Exception:
+        pass
+    return fallback
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +368,10 @@ def get_registered_users() -> list[int]:
 # Daily Note & Habit Check-in Logic (Syncs via rclone)
 # ---------------------------------------------------------------------------
 def get_daily_note_content(date_str: str) -> tuple[str, bool]:
-    """Reads daily note content from Google Drive, or returns a template if missing."""
+    """DEPRECATED in v2: habit check-ins now use local SQLite (habit_store.py).
+
+    Reads daily note content from Google Drive, or returns a minimal template if missing.
+    """
     filepath = os.path.join(DAILY_NOTES_DIR, f"{date_str}.md")
     remote = mount_path_to_remote(filepath)
     
@@ -356,7 +380,7 @@ def get_daily_note_content(date_str: str) -> tuple[str, bool]:
     if result.returncode == 0:
         return result.stdout.decode("utf-8"), True
     else:
-        # Generate initial template
+        # Minimal v2 template (removed 3 reflection questions)
         template = f"""---
 创建时间: {date_str} 20:00
 标签: #日记 #个人审计
@@ -368,22 +392,16 @@ def get_daily_note_content(date_str: str) -> tuple[str, bool]:
         for h in HABITS_CONFIG:
             template += f"- [ ] {h['name']}\n"
             
-        template += """
-## ✍️ 日常记录
-- **关于发呆/冥想**：（发呆的2分钟里，我脑子里突然冒出了什么想法？）
-- **关于读书**：（今天读这5分钟书，看到最喜欢的一句话是什么？）
-- **关于不刷手机**：（放下手机的这5分钟，我观察到了什么？）
-
-"""
+        template += "\n## ✍️ 今日记录（可选）\n- \n"
         return template, False
 
 def write_daily_note(date_str: str, content: str):
-    """Saves updated daily note content back to Google Drive."""
+    """DEPRECATED in v2: Saves updated daily note content back to Google Drive."""
     filepath = os.path.join(DAILY_NOTES_DIR, f"{date_str}.md")
     remote = mount_path_to_remote(filepath)
     
     # Write to a temp local file first
-    temp_path = f"/tmp/daily_{date_str}_{uuid4()}.md"
+    temp_path = os.path.join(tempfile.gettempdir(), f"daily_{date_str}_{uuid4()}.md")
     with open(temp_path, "w", encoding="utf-8") as f:
         f.write(content)
         
@@ -413,7 +431,7 @@ def check_habit_checked_local(date_str: str, habit_name: str, existing_files: se
         return False, False
 
 def calculate_habit_streak(habit_name: str) -> int:
-    """Calculates the current continuous streak of a habit going backwards from today."""
+    """DEPRECATED in v2: Calculates the current continuous streak from local FUSE daily notes."""
     today = datetime.date.today()
     streak = 0
     
@@ -1232,6 +1250,76 @@ async def open_question_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Open question job failed: {e}")
 
+def sync_weekly_habit_report(ref_date: datetime.date | None = None) -> tuple[str, bool]:
+    """Sync weekly habit summary markdown to Google Drive via rclone (idempotent overwrite).
+
+    Target path: <OBSIDIAN_BASE_PATH>/03 资产库_Areas/每周复盘/习惯周报_YYYY-Www.md
+    (No trailing spaces in any path component.)
+    """
+    filename, md_content = habit_store.render_weekly_markdown(ref_date)
+    dest_path = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "每周复盘", filename)
+    temp_path = os.path.join(tempfile.gettempdir(), f"weekly_habit_{uuid4()}.md")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(md_content)
+        ok = rclone_write_new(temp_path, dest_path)
+        if ok:
+            logger.info(f"Weekly habit report synced: {dest_path}")
+        else:
+            logger.error(f"Weekly habit report sync failed (will retry next week): {dest_path}")
+        return filename, ok
+    except Exception as e:
+        logger.error(f"Weekly habit report sync error: {e}")
+        return filename, False
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
+    """Sunday weekly summary: sync habit report via rclone + send 1 summary message with 1 open question."""
+    logger.info("Running weekly habit summary job...")
+    users = get_registered_users()
+    now = now_sg()
+
+    filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
+    stats = habit_store.get_week_stats(now.date())
+
+    lines = [
+        f"📊 本周复盘（{stats['iso_week']}）",
+        f"• 本周完成：{stats['days_any_done']}/7 天（主线 {stats['done_by_habit']['mainline']}/7 · 停顿 {stats['done_by_habit']['pause']}/7）",
+        f"• 本周已响应：{stats['days_responded']}/7 天",
+        f"• 周报同步：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
+    ]
+
+    reply_markup = None
+    try:
+        from open_questions import pick_random_unanswered_question
+
+        pick_data = await asyncio.to_thread(pick_random_unanswered_question, OBSIDIAN_BASE_PATH)
+        if pick_data:
+            context.bot_data["oq_latest_pick"] = pick_data
+            oq_title = pick_data["filename"].replace(".md", "")
+            oq_prompt = pick_data["prompt"]
+            lines.extend(["", "💭 本周开放性思考", f"{oq_title}", f"{oq_prompt}"])
+            reply_markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✍️ 开始回答 (限3句话)", callback_data="answer_oq")]]
+            )
+    except Exception as e:
+        logger.error(f"Failed to attach weekly open question: {e}")
+
+    message_text = "\n".join(lines)
+    for chat_id in users:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=message_text,
+                reply_markup=reply_markup,
+            )
+        except Exception as e:
+            logger.error(f"Failed to send weekly summary to {chat_id}: {e}")
+
+
 def main() -> None:
     """Start the bot."""
     # Start background HTTP server for mobile metrics (StayFree + MacroDroid)
@@ -1282,17 +1370,37 @@ def main() -> None:
             first=10,
             name="shift_habit_push",
         )
-            
-        # Morning Briefing Job (08:00 AM UTC+8)
-        morning_brief_time = datetime.time(hour=8, minute=0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
-        application.job_queue.run_daily(morning_brief_job, time=morning_brief_time, name="morning_briefing")
-        
-        oq_time = datetime.time(hour=21, minute=0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
-        application.job_queue.run_daily(open_question_job, time=oq_time, name="open_question_push")
-        
-        # Screentime Audit Job (23:50 UTC+8)
-        screentime_time = datetime.time(hour=23, minute=50, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
-        application.job_queue.run_daily(screentime_audit_job, time=screentime_time, name="screentime_audit_push")
+
+        # v2: Weekly summary + rclone habit sync (Sunday, default 20:00 Asia/Singapore)
+        # Note: python-telegram-bot v20+ uses days=(0,) for Sunday.
+        w_hour, w_min = _parse_hhmm(os.getenv("WEEKLY_SUMMARY_TIME", "20:00"), fallback=(20, 0))
+        weekly_time = datetime.time(hour=w_hour, minute=w_min, tzinfo=SG_TZ)
+        application.job_queue.run_daily(
+            weekly_summary_job,
+            time=weekly_time,
+            days=(0,),
+            name="weekly_summary_push",
+        )
+        logger.info(f"Scheduled weekly_summary_push on Sunday at {w_hour:02d}:{w_min:02d} Asia/Singapore.")
+
+        # Optional v1 daily pushes (default OFF in v2; manual /brief /oq /audit always remain available)
+        if _env_flag("PUSH_MORNING_BRIEF", default=False):
+            morning_brief_time = datetime.time(hour=8, minute=0, tzinfo=SG_TZ)
+            application.job_queue.run_daily(morning_brief_job, time=morning_brief_time, name="morning_briefing")
+        else:
+            logger.info("Skipped daily morning_briefing (PUSH_MORNING_BRIEF=false; /brief still available).")
+
+        if _env_flag("PUSH_OPEN_QUESTION_DAILY", default=False):
+            oq_time = datetime.time(hour=21, minute=0, tzinfo=SG_TZ)
+            application.job_queue.run_daily(open_question_job, time=oq_time, name="open_question_push")
+        else:
+            logger.info("Skipped daily open_question_push (PUSH_OPEN_QUESTION_DAILY=false; /oq still available).")
+
+        if _env_flag("PUSH_SCREENTIME_DAILY", default=False):
+            screentime_time = datetime.time(hour=23, minute=50, tzinfo=SG_TZ)
+            application.job_queue.run_daily(screentime_audit_job, time=screentime_time, name="screentime_audit_push")
+        else:
+            logger.info("Skipped daily screentime_audit_push (PUSH_SCREENTIME_DAILY=false; /audit still available).")
         
     else:
         logger.warning("JobQueue is not initialized! Scheduled pushes will not work. Please install python-telegram-bot[job-queue] on the server.")
