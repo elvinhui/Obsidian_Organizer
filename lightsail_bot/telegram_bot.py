@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import time
 import shutil
 import subprocess
@@ -12,10 +13,35 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from uuid import uuid4
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 from google import genai
 from google.genai import types
 import asyncio
+
+_BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BOT_DIR not in sys.path:
+    sys.path.insert(0, _BOT_DIR)
+
+from habit_store import (
+    HABITS_CONFIG,
+    HABIT_NAME_BY_ID,
+    HabitStore,
+    SG_TZ,
+    normalize_habit_id,
+    now_sg,
+    today_sg_str,
+)
+from shift_schedule import (
+    SHIFT_LABELS,
+    VALID_SHIFTS,
+    build_daily_card_text,
+    get_push_time_str,
+    load_mainline,
+    load_shift_config,
+    resolve_shift_for_date,
+    should_send_daily_push,
+)
 
 # Load environment variables
 load_dotenv()
@@ -70,12 +96,8 @@ else:
 DAILY_NOTES_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "日记")
 CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
 
-HABITS_CONFIG = [
-    {"id": "meditate", "name": "冥想 2 分钟", "time": "09:00"},
-    {"id": "read", "name": "读书 5 分钟", "time": "14:00"},
-    {"id": "nophone", "name": "不刷手机 5 分钟", "time": "20:00"},
-    {"id": "stare", "name": "发呆 2 分钟", "time": "22:00"}
-]
+# Local SQLite store for v2 habit check-ins (no rclone on callback path)
+habit_store = HabitStore()
 
 
 # ---------------------------------------------------------------------------
@@ -579,14 +601,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     register_user(chat_id)
     await update.message.reply_text(
         f"你好！我是你的 Obsidian Inbox 助理。\n\n"
-        f"⚡ **微习惯系统已为你激活！**\n"
-        f"ℹ️ **你的 Chat ID 是**：`{chat_id}` *(设置 MacroDroid 时可用此 ID)*\n\n"
-        f"你可以发送 /habits 开启打卡看板。\n"
-        f"我会在以下精力高峰期为你推送原子任务提醒：\n"
-        f"1. 09:00 - 🧘 冥想 2 分钟\n"
-        f"2. 14:00 - 📚 读书 5 分钟\n"
-        f"3. 20:00 - 📵 不刷手机 5 分钟\n"
-        f"4. 22:00 - 🌫️ 发呆 2 分钟\n\n"
+        f"⚡ **微习惯系统已激活（v2 精简版）**\n"
+        f"ℹ️ **你的 Chat ID**：`{chat_id}`\n\n"
+        f"每天按你的班次推一次，发送 /today 可随时查看和打卡。\n"
+        f"常用命令：/today 今日卡片 · /shift 切换班次 · /habits 今日状态 · /week 本周统计。\n\n"
         f"发送文字、链接、语音或文档，我会自动帮你分类并写入到 Inbox 中。",
         parse_mode="Markdown"
     )
@@ -692,78 +710,198 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(f"❌ 发生致命错误: {e}")
 
 
+def build_daily_card_markup() -> InlineKeyboardMarkup:
+    """Inline buttons for v2 daily habit card."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ 主线完成", callback_data="habit2:done:mainline"),
+            InlineKeyboardButton("✅ 停顿完成", callback_data="habit2:done:pause"),
+        ],
+        [
+            InlineKeyboardButton("⏭ 今天跳过", callback_data="habit2:skip_all"),
+            InlineKeyboardButton("🕑 2 小时后再提醒", callback_data="habit2:snooze"),
+        ],
+    ])
+
+
+def _render_today_card(date_str: str, include_statuses: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    cfg = load_shift_config()
+    shift_type = resolve_shift_for_date(date_str, habit_store, cfg)
+    mainline = load_mainline()
+    statuses = habit_store.get_day_statuses(date_str) if include_statuses else None
+    text = build_daily_card_text(shift_type, mainline, statuses=statuses)
+    return text, build_daily_card_markup()
+
+
+async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Manually display today's habit card without writing to push_log."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    today_str = today_sg_str()
+    text, markup = _render_today_card(today_str, include_statuses=True)
+    await update.message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Set today's shift override: /shift early|late|night|rest."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    today_str = today_sg_str()
+    cfg = load_shift_config()
+
+    if not context.args or context.args[0].strip().lower() not in VALID_SHIFTS:
+        current_shift = resolve_shift_for_date(today_str, habit_store, cfg)
+        push_time = get_push_time_str(current_shift, cfg)
+        await update.message.reply_text(
+            f"当前今日班次：{current_shift}（{SHIFT_LABELS[current_shift]}，推送时间 {push_time}）\n"
+            f"用法：/shift early|late|night|rest"
+        )
+        return
+
+    new_shift = context.args[0].strip().lower()
+    habit_store.set_shift_override(today_str, new_shift)
+    new_time = get_push_time_str(new_shift, cfg)
+
+    if habit_store.has_pushed_today(today_str):
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}）。今日推送已发送过，不再重复推送。"
+        )
+        return
+
+    should_send, _, reason = should_send_daily_push(habit_store, now=now_sg(), config=cfg)
+    if should_send:
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}，目标时间 {new_time}），将在下次轮询自动推送，或直接发 /today 立即查看。"
+        )
+    elif reason == "window_expired":
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}，目标时间 {new_time} 已超 4 小时窗口，今日不补发；可发 /today 随时打卡）。"
+        )
+    else:
+        await update.message.reply_text(
+            f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}），今日将于 {new_time} 推送。"
+        )
+
+
 async def habits_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Send today's habits list with inline check-in buttons."""
-    keyboard = []
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    content, existed = get_daily_note_content(today_str)
-    
-    # If note didn't exist, write template first
-    if not existed:
-        write_daily_note(today_str, content)
-        
-    # Check which habits are completed today
+    """Show today's habit status and weekly completion count from local SQLite (no rclone)."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    now = now_sg()
+    today_str = now.strftime("%Y-%m-%d")
+    statuses = habit_store.get_day_statuses(today_str)
+    stats = habit_store.get_week_stats(now.date())
+
+    def fmt_icon(st: str | None) -> str:
+        if st == "done":
+            return "✅"
+        if st == "skipped":
+            return "⏭"
+        return "⬜"
+
+    lines = [f"⚡ 今日微习惯（{today_str}）"]
     for h in HABITS_CONFIG:
-        pattern_done = rf"- \[x\]\s*{re.escape(h['name'])}"
-        is_done = re.search(pattern_done, content, re.IGNORECASE) is not None
-        
-        status_icon = "✅" if is_done else "⬜"
-        button_text = f"{status_icon} {h['name']}"
-        callback_data = f"habit_done:{h['id']}"
-        keyboard.append([InlineKeyboardButton(button_text, callback_data=callback_data)])
-        
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text(
-        "⚡ **今日微习惯打卡看板**\n请选择你已完成的原子习惯：",
-        reply_markup=reply_markup
+        hid = h["id"]
+        lines.append(f"{fmt_icon(statuses.get(hid))} {h['name']} · 本周 {stats['done_by_habit'][hid]}/7")
+    lines.append(f"\n本周完成 {stats['days_any_done']}/7 · 已响应 {stats['days_responded']}/7")
+
+    await update.message.reply_text("\n".join(lines), reply_markup=build_daily_card_markup())
+
+
+async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show this week's daily habit status (done/skipped/none) from local SQLite."""
+    if update.effective_chat:
+        register_user(update.effective_chat.id)
+    stats = habit_store.get_week_stats(now_sg().date())
+
+    def fmt(st: str | None) -> str:
+        if st == "done":
+            return "✅"
+        if st == "skipped":
+            return "⏭"
+        return "—"
+
+    lines = [f"📅 本周微习惯（{stats['iso_week']}）"]
+    for day in stats["days"]:
+        st = day["statuses"]
+        lines.append(
+            f"{day['date'][5:]} {day['weekday']}：主线 {fmt(st['mainline'])} | 停顿 {fmt(st['pause'])}"
+        )
+    lines.append(
+        f"\n完成 {stats['days_any_done']}/7 天 · 已响应 {stats['days_responded']}/7 天"
+        f"（主线 {stats['done_by_habit']['mainline']}/7，停顿 {stats['done_by_habit']['pause']}/7）"
     )
+    await update.message.reply_text("\n".join(lines))
 
 
 async def habit_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handles clicks on inline buttons for habit check-ins."""
+    """Handles inline button clicks for v2 and legacy habit check-ins (SQLite-only, < 2s, no rclone)."""
     query = update.callback_query
-    await query.answer()
-    
-    data = query.data
-    if not data.startswith("habit_done:"):
+    data = query.data or ""
+    now = now_sg()
+    today_str = now.strftime("%Y-%m-%d")
+
+    feedback_line = None
+
+    if data.startswith("habit2:done:"):
+        raw_id = data.split(":", 2)[2]
+        norm_id = normalize_habit_id(raw_id)
+        if not norm_id:
+            await query.answer("未知习惯项")
+            return
+        habit_store.record_habit(today_str, norm_id, "done", source="push", now=now)
+        stats = habit_store.get_week_stats(now.date())
+        done_cnt = stats["done_by_habit"][norm_id]
+        feedback_line = f"✅ {HABIT_NAME_BY_ID[norm_id]} · 本周 {done_cnt}/7"
+        await query.answer(feedback_line)
+
+    elif data == "habit2:skip_all":
+        habit_store.skip_all(today_str, source="push", now=now)
+        stats = habit_store.get_week_stats(now.date())
+        feedback_line = f"⏭ 今天跳过，没关系 · 本周已响应 {stats['days_responded']}/7"
+        await query.answer(feedback_line)
+
+    elif data == "habit2:snooze":
+        due_at = habit_store.request_snooze(today_str, now=now, delay_hours=2)
+        if due_at is not None:
+            feedback_line = f"🕑 好的，将于 {due_at.strftime('%H:%M')} 再提醒一次"
+        else:
+            feedback_line = "ℹ️ 今天已经延迟提醒过一次啦"
+        await query.answer(feedback_line)
+
+    elif data.startswith("habit_done:"):
+        # Legacy button compatibility (meditate/stare/nophone -> pause, read -> mainline)
+        raw_id = data.split(":", 1)[1]
+        norm_id = normalize_habit_id(raw_id)
+        if not norm_id:
+            await query.answer("未知习惯项")
+            return
+        habit_store.record_habit(today_str, norm_id, "done", source="legacy", now=now)
+        stats = habit_store.get_week_stats(now.date())
+        done_cnt = stats["done_by_habit"][norm_id]
+        feedback_line = f"✅ {HABIT_NAME_BY_ID[norm_id]} · 本周 {done_cnt}/7"
+        await query.answer(feedback_line)
+        try:
+            await query.edit_message_text(feedback_line)
+        except BadRequest:
+            pass
         return
-        
-    habit_id = data.split(":")[1]
-    habit = next((h for h in HABITS_CONFIG if h["id"] == habit_id), None)
-    if not habit:
+    else:
+        await query.answer()
         return
-        
-    habit_name = habit["name"]
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    
-    content, existed = get_daily_note_content(today_str)
-    
-    # Check if already completed
-    pattern_done = rf"- \[x\]\s*{re.escape(habit_name)}"
-    if re.search(pattern_done, content, re.IGNORECASE):
-        await query.edit_message_text(f"✅ 你今天已经完成过【{habit_name}】了！")
-        return
-        
-    # Replace - [ ] with - [x]
-    pattern_todo = rf"- \[ \]\s*{re.escape(habit_name)}"
-    updated_content = re.sub(pattern_todo, f"- [x] {habit_name}", content, flags=re.IGNORECASE)
-    
-    # Write back
-    write_daily_note(today_str, updated_content)
-    
-    # Calculate Streak
-    streak = calculate_habit_streak(habit_name)
-    multiplier = (1.05 ** streak) if streak > 0 else 1.0
-    
-    reply_text = (
-        f"🎉 **打卡成功！多巴胺 +1**\n\n"
-        f"你已成功完成：**{habit_name}**\n"
-        f"🔥 连续打卡天数：`{streak}` 天\n"
-        f"📈 习惯复利系数：`{multiplier:.2f}x` (1.05^Streak)\n\n"
-        f"*“每一天的微小累积，终将引发质变的洪流。”*"
-    )
-    
-    await query.edit_message_text(reply_text, parse_mode="Markdown")
+
+    if feedback_line:
+        card_text, markup = _render_today_card(today_str, include_statuses=True)
+        updated_text = f"{card_text}\n\n{feedback_line}"
+        try:
+            await query.edit_message_text(
+                updated_text,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except BadRequest:
+            # Message content unchanged (idempotent duplicate click)
+            pass
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -897,7 +1035,63 @@ async def morning_brief_job(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Morning brief job failed: {e}")
 
 
+async def shift_habit_push_job(context: ContextTypes.DEFAULT_TYPE):
+    """Checked every 15 minutes: sends at most one shift-aware daily card per day, plus one optional snooze."""
+    users = get_registered_users()
+    if not users:
+        return
+
+    now = now_sg()
+    today_str = now.strftime("%Y-%m-%d")
+    cfg = load_shift_config()
+
+    should_send, shift_type, reason = should_send_daily_push(habit_store, now=now, config=cfg)
+    if should_send:
+        mainline = load_mainline()
+        text = build_daily_card_text(shift_type, mainline)
+        markup = build_daily_card_markup()
+        sent_any = False
+        for chat_id in users:
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                sent_any = True
+            except Exception as e:
+                logger.error(f"Failed to send daily habit push to {chat_id}: {e}")
+        if sent_any:
+            habit_store.record_push_sent(today_str, shift_type, now=now)
+            logger.info(f"Daily habit push sent for {today_str} (shift={shift_type}).")
+        return
+
+    if habit_store.is_snooze_due(today_str, now=now):
+        shift_type = resolve_shift_for_date(today_str, habit_store, cfg)
+        mainline = load_mainline()
+        statuses = habit_store.get_day_statuses(today_str)
+        text = build_daily_card_text(shift_type, mainline, statuses=statuses)
+        markup = build_daily_card_markup()
+        sent_any = False
+        for chat_id in users:
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"🕑 延迟提醒\n{text}",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                sent_any = True
+            except Exception as e:
+                logger.error(f"Failed to send snoozed habit push to {chat_id}: {e}")
+        if sent_any:
+            habit_store.mark_snooze_sent(today_str)
+            logger.info(f"Snoozed habit push sent for {today_str}.")
+
+
 def make_push_job(habit_item):
+    """Deprecated in v2: replaced by shift_habit_push_job."""
     async def push_job(context: ContextTypes.DEFAULT_TYPE):
         users = get_registered_users()
         if not users:
@@ -1057,6 +1251,9 @@ def main() -> None:
     # Commands
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("debug_paths", debug_paths))
+    application.add_handler(CommandHandler("today", today_command))
+    application.add_handler(CommandHandler("shift", shift_command))
+    application.add_handler(CommandHandler("week", week_command))
     application.add_handler(CommandHandler("habits", habits_command))
     application.add_handler(CommandHandler("brief", trigger_brief_command))
     application.add_handler(CommandHandler("audit", trigger_audit_command))
@@ -1073,16 +1270,18 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
     # Callbacks
-    application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^habit_done:"))
+    application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^(habit2:|habit_done:)"))
     application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^answer_oq"))
 
-    # Scheduled Pushes (UTC+8 / China Time)
+    # Scheduled Pushes (Asia/Singapore, UTC+8)
     if application.job_queue:
-        for h in HABITS_CONFIG:
-            t_hour, t_min = map(int, h["time"].split(":"))
-            t_time = datetime.time(hour=t_hour, minute=t_min, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
-            job_func = make_push_job(h)
-            application.job_queue.run_daily(job_func, time=t_time, name=f"push_habit_{h['id']}")
+        # v2: Single shift-aware daily push checked every 15 minutes
+        application.job_queue.run_repeating(
+            shift_habit_push_job,
+            interval=900,
+            first=10,
+            name="shift_habit_push",
+        )
             
         # Morning Briefing Job (08:00 AM UTC+8)
         morning_brief_time = datetime.time(hour=8, minute=0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))

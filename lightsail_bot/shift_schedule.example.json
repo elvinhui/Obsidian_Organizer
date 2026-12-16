@@ -1,0 +1,12 @@
+{
+  "push_time_by_shift": {
+    "early": "15:30",
+    "late": "10:00",
+    "night": "16:00",
+    "rest": "10:00"
+  },
+  "default_shift": "rest",
+  "dates": {
+    "2026-12-16": "night"
+  }
+}
