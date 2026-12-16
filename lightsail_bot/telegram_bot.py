@@ -1,3 +1,4 @@
+import functools
 import hmac
 import os
 import re
@@ -63,11 +64,47 @@ INBOX_DIR = os.getenv("INBOX_DIR", "").strip()
 IDEAS_DIR = os.getenv("IDEAS_DIR", "").strip()
 RESCUETIME_API_KEY = os.getenv("RESCUETIME_API_KEY", "").strip()
 
-# Setup logging
+_TOKEN_REDACT_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}")
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Mask Telegram bot tokens (`bot<digits>:<token>`) in log strings."""
+    return _TOKEN_REDACT_RE.sub("bot<REDACTED>", text)
+
+
+class TokenRedactionFilter(logging.Filter):
+    """Logging filter that redacts Telegram bot tokens from messages and format args."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_text(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: redact_sensitive_text(v) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_sensitive_text(a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, str):
+                record.args = redact_sensitive_text(record.args)
+        return True
+
+
+# Setup logging with token redaction and quiet httpx
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
+_redaction_filter = TokenRedactionFilter()
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_redaction_filter)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+logger.addFilter(_redaction_filter)
 
 # Verify environment
 if not all([TELEGRAM_BOT_TOKEN, GEMINI_API_KEY]):
@@ -383,40 +420,61 @@ def rclone_write_new(local_path, dest_path):
 
 
 # ---------------------------------------------------------------------------
-# Registered Users Persistence (for scheduled pushes)
+# Strict Chat Whitelist (P0 Security: only TELEGRAM_CHAT_ID from .env allowed)
 # ---------------------------------------------------------------------------
+def get_allowed_chat_ids() -> set[int]:
+    """Return whitelisted chat IDs strictly from .env TELEGRAM_CHAT_ID (supports comma-separated)."""
+    raw = (os.getenv("TELEGRAM_CHAT_ID") or "").strip().strip('"').strip("'")
+    allowed: set[int] = set()
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            allowed.add(int(cleaned))
+        except ValueError:
+            logger.warning("Ignoring invalid non-integer entry in TELEGRAM_CHAT_ID.")
+    return allowed
+
+
+def is_authorized_chat(chat_id: int | None) -> bool:
+    if chat_id is None:
+        return False
+    return chat_id in get_allowed_chat_ids()
+
+
+def require_authorized(func):
+    """Decorator enforcing strict TELEGRAM_CHAT_ID whitelist on all bot handlers."""
+
+    @functools.wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        chat_id = update.effective_chat.id if update and update.effective_chat else None
+        if not is_authorized_chat(chat_id):
+            logger.warning(f"Rejected unauthorized access from chat_id={chat_id}")
+            if update and update.callback_query:
+                try:
+                    await update.callback_query.answer("⛔ 未经授权", show_alert=True)
+                except Exception:
+                    pass
+            elif update and update.effective_message:
+                try:
+                    await update.effective_message.reply_text("⛔ 未经授权的访问。")
+                except Exception:
+                    pass
+            return None
+        return await func(update, context, *args, **kwargs)
+
+    return wrapper
+
+
 def register_user(chat_id: int):
-    try:
-        users = []
-        if os.path.exists(CHAT_ID_FILE):
-            with open(CHAT_ID_FILE, "r") as f:
-                users = json.load(f)
-        if chat_id not in users:
-            users.append(chat_id)
-            with open(CHAT_ID_FILE, "w") as f:
-                json.dump(users, f)
-            logger.info(f"Registered new user for scheduled pushes: {chat_id}")
-    except Exception as e:
-        logger.error(f"Failed to register user: {e}")
+    """DEPRECATED (P0 Security): automatic user registration is disabled."""
+    return
+
 
 def get_registered_users() -> list[int]:
-    users = []
-    env_chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID")
-    if env_chat_id:
-        try:
-            users.append(int(str(env_chat_id).strip()))
-        except ValueError:
-            pass
-    try:
-        if os.path.exists(CHAT_ID_FILE):
-            with open(CHAT_ID_FILE, "r") as f:
-                file_users = json.load(f)
-                for u in file_users:
-                    if u not in users:
-                        users.append(u)
-    except Exception as e:
-        logger.error(f"Failed to read registered users: {e}")
-    return users
+    """Return authorized push target chat IDs strictly from TELEGRAM_CHAT_ID whitelist."""
+    return sorted(get_allowed_chat_ids())
 
 # ---------------------------------------------------------------------------
 # Daily Note & Habit Check-in Logic (Syncs via rclone)
@@ -652,6 +710,7 @@ def upload_and_process_with_gemini(file_path: str, prompt: str) -> str:
         client.files.delete(name=gemini_file.name)
 
 
+@require_authorized
 async def debug_paths(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Debug command to list exact Google Drive folder names."""
     try:
@@ -667,10 +726,10 @@ async def debug_paths(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as e:
         await update.message.reply_text(f"查询失败: {e}")
 
+@require_authorized
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send a message when the command /start is issued."""
     chat_id = update.effective_chat.id
-    register_user(chat_id)
     await update.message.reply_text(
         f"你好！我是你的 Obsidian Inbox 助理。\n\n"
         f"⚡ **微习惯系统已激活（v2 精简版）**\n"
@@ -682,6 +741,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+@require_authorized
 async def handle_usage_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text
     logger.info("Received UsageStats report.")
@@ -735,12 +795,11 @@ async def handle_usage_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text(f"❌ 注意力审计失败: {e}")
 
 
+@require_authorized
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles standard text messages or links."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     text = update.message.text
-    logger.info(f"Received text: {text}")
+    logger.info(f"Received text message (len={len(text)})")
     
     if text.startswith("[UsageStats]"):
         await handle_usage_stats(update, context)
@@ -784,7 +843,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         else:
             await update.message.reply_text("❌ 分类或写入失败，请检查服务器日志。")
     except asyncio.TimeoutError:
-        logger.error(f"classify_and_save timed out after 60s for text: {text}")
+        logger.error(f"classify_and_save timed out after 60s (len={len(text)})")
         await update.message.reply_text("❌ 处理超时（超过60秒），大模型API无响应，请稍后再试。")
     except Exception as e:
         logger.error(f"classify_and_save crashed: {e}")
@@ -825,10 +884,9 @@ def _save_mainline_from_text(raw_text: str) -> dict[str, str]:
     return save_mainline(title=cleaned, url=None, now=now_sg())
 
 
+@require_authorized
 async def mainline_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """View or update current learning mainline: /mainline [new title [url]]."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     raw_args = " ".join(context.args).strip() if context.args else ""
     if not raw_args:
         ml = load_mainline()
@@ -852,6 +910,7 @@ async def mainline_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+@require_authorized
 async def mainline_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle weekly summary mainline buttons: mainline:keep / mainline:edit."""
     query = update.callback_query
@@ -873,19 +932,17 @@ async def mainline_callback_handler(update: Update, context: ContextTypes.DEFAUL
     await query.answer()
 
 
+@require_authorized
 async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Manually display today's habit card without writing to push_log."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     today_str = today_sg_str()
     text, markup = _render_today_card(today_str, include_statuses=True)
     await update.message.reply_text(text, reply_markup=markup, disable_web_page_preview=True)
 
 
+@require_authorized
 async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Set today's shift override: /shift early|late|rest."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     today_str = today_sg_str()
     cfg = load_shift_config()
 
@@ -931,26 +988,23 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+@require_authorized
 async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Restore daily habit push cadence."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     habit_store.set_cadence_mode("daily", now=now_sg(), reduced_notice_pending=False)
     await update.message.reply_text("✅ 已恢复每天按班次推送一次。发送 /today 可随时查看今日卡片。")
 
 
+@require_authorized
 async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Pause automatic habit pushes (/today remains available)."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     habit_store.set_cadence_mode("paused", now=now_sg(), reduced_notice_pending=False)
     await update.message.reply_text("⏸ 已暂停习惯自动推送。随时可发 /today 手动打卡，发 /daily 恢复推送。")
 
 
+@require_authorized
 async def habits_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show today's habit status and weekly completion count from local SQLite (no rclone)."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     now = now_sg()
     today_str = now.strftime("%Y-%m-%d")
     statuses = habit_store.get_day_statuses(today_str)
@@ -972,10 +1026,9 @@ async def habits_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text("\n".join(lines), reply_markup=build_daily_card_markup())
 
 
+@require_authorized
 async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show this week's daily habit status (done/skipped/none) from local SQLite."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     stats = habit_store.get_week_stats(now_sg().date())
 
     def fmt(st: str | None) -> str:
@@ -998,6 +1051,7 @@ async def week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text("\n".join(lines))
 
 
+@require_authorized
 async def habit_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles inline button clicks for v2 and legacy habit check-ins (SQLite-only, < 2s, no rclone)."""
     query = update.callback_query
@@ -1068,10 +1122,9 @@ async def habit_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             pass
 
 
+@require_authorized
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles voice messages."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     voice = update.message.voice
     file_id = voice.file_id
     
@@ -1088,7 +1141,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         prompt = "请将这段语音转写为纯文本。不要做任何润色，直接输出逐字稿即可。"
         transcript = await asyncio.to_thread(upload_and_process_with_gemini, temp_path, prompt)
         
-        logger.info(f"Voice transcript: {transcript}")
+        logger.info(f"Voice transcription completed (len={len(transcript)})")
 
         # Phase 2.5.2: If user is answering an open question, save voice transcript as the answer
         oq_pick = context.user_data.get("answering_oq")
@@ -1117,10 +1170,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             os.remove(temp_path)
 
 
+@require_authorized
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles document uploads (PDF, DOC)."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
     document = update.message.document
     file_id = document.file_id
     filename = document.file_name
@@ -1139,7 +1191,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         prompt = "请提取并总结这份文档的核心内容，输出一段精准的摘要，字数控制在200字以内。"
         summary = await asyncio.to_thread(upload_and_process_with_gemini, temp_path, prompt)
         
-        logger.info(f"Document summary: {summary}")
+        logger.info(f"Document summary completed (len={len(summary)})")
         await update.message.reply_text(f"📄 文档摘要：\n{summary}\n\n正在进行分类入库...")
         
         category = await asyncio.to_thread(classify_and_save, f"[文档: {filename}] {summary}")
@@ -1152,12 +1204,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
+@require_authorized
 async def trigger_brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manually trigger the morning brief."""
-    if update.effective_chat.id not in get_registered_users():
-        await update.message.reply_text("⛔ 未经授权的用户。")
-        return
-        
     await update.message.reply_text("🔄 正在手动生成晨报，请稍候（可能需要 1-2 分钟）...")
     
     try:
@@ -1352,6 +1401,7 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
     return None
 
 
+@require_authorized
 async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles clicks on pushed card inline buttons: card:read:, card:full:, card:quiz:."""
     query = update.callback_query
@@ -1468,6 +1518,7 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             await query.message.reply_text(f"❌ 卡片操作失败：{e}")
 
 
+@require_authorized
 async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles clicks on Open Question buttons: answer_oq, oq:next, oq:skip."""
     query = update.callback_query
@@ -1570,11 +1621,9 @@ async def screentime_audit_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Screentime audit job failed: {e}")
 
+@require_authorized
 async def trigger_audit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show yesterday's screen time summary from local screentime.db (v2.6)."""
-    if update.effective_chat:
-        register_user(update.effective_chat.id)
-
     yesterday_str = (now_sg().date() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
     summary = screentime_store.get_day_summary(yesterday_str)
 
@@ -1822,6 +1871,7 @@ def main() -> None:
     application.add_handler(CommandHandler("brief", trigger_brief_command))
     application.add_handler(CommandHandler("audit", trigger_audit_command))
     
+    @require_authorized
     async def trigger_oq_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("正在为您抽取今天的开放性思考题...")
         await open_question_job(context)

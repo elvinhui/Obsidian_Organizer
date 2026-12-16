@@ -259,7 +259,11 @@ def test_card_full_callback_uses_recorded_path_first(monkeypatch, tmp_path):
         async def answer(self, text=""):
             pass
 
+    class FakeChat:
+        id = 123456
+
     class FakeUpdate:
+        effective_chat = FakeChat()
         callback_query = FakeQuery()
 
     class FakeContext:
