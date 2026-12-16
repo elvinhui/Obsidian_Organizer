@@ -35,23 +35,25 @@ object UsageCollector {
     }
 
     /**
-     * Collect yesterday's full 00:00..24:00 per-app foreground minutes and unlock count.
+     * Collect full 00:00..24:00 per-app foreground minutes and unlock count for `daysAgo` days before today
+     * (1 = yesterday, 2 = 2 days ago, 3 = 3 days ago).
      * Collects ONLY package name, app label, and minutes — no notifications, location, or content.
      */
-    fun collectYesterdayPayload(context: Context): JSONObject {
-        val todayStart = Calendar.getInstance().apply {
+    fun collectPayloadForDaysAgo(context: Context, daysAgo: Int): JSONObject {
+        val endDayStart = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, -(daysAgo - 1))
         }
-        val yesterdayStart = (todayStart.clone() as Calendar).apply {
+        val targetStart = (endDayStart.clone() as Calendar).apply {
             add(Calendar.DAY_OF_YEAR, -1)
         }
 
-        val startMs = yesterdayStart.timeInMillis
-        val endMs = todayStart.timeInMillis
-        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(yesterdayStart.time)
+        val startMs = targetStart.timeInMillis
+        val endMs = endDayStart.timeInMillis
+        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(targetStart.time)
 
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startMs, endMs)
@@ -101,6 +103,13 @@ object UsageCollector {
             put("apps", appsArray)
         }
     }
+
+    fun collectYesterdayPayload(context: Context): JSONObject =
+        collectPayloadForDaysAgo(context, 1)
+
+    /** Collect the last `days` completed calendar days (default 3: yesterday..3 days ago) for idempotent backfill. */
+    fun collectRecentDaysPayloads(context: Context, days: Int = 3): List<JSONObject> =
+        (1..days.coerceAtLeast(1)).map { d -> collectPayloadForDaysAgo(context, d) }
 
     private fun countUnlocks(usm: UsageStatsManager, startMs: Long, endMs: Long): Int {
         return try {

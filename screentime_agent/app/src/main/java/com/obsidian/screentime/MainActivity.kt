@@ -94,11 +94,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnUploadNow = Button(this).apply {
-            text = "立即上报昨日"
+            text = "立即上报（含近 3 天回填）"
             setOnClickListener {
-                statusView.text = "⏳ 正在采集昨日数据并上报..."
+                statusView.text = "⏳ 正在采集近 3 天数据并上报..."
                 ioExecutor.execute {
-                    val outcome = ScreenTimeUploader.uploadYesterday(this@MainActivity)
+                    val outcome = ScreenTimeUploader.uploadRecentDays(this@MainActivity, days = 3)
                     runOnUiThread {
                         statusView.text = if (outcome.success) "✅ ${outcome.message}" else "❌ ${outcome.message}"
                     }
