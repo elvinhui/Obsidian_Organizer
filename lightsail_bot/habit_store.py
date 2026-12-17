@@ -174,6 +174,12 @@ class HabitStore:
                     mtime        REAL NOT NULL DEFAULT 0,
                     updated_at   TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS answering_oq (
+                    chat_id    INTEGER PRIMARY KEY,
+                    filename   TEXT NOT NULL,
+                    filepath   TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe migration for existing habit.db
@@ -577,6 +583,70 @@ class HabitStore:
                     continue
             matches.append(entry)
         return matches
+
+    # -----------------------------------------------------------------------
+    # Active answering_oq session persistence (survives bot restart, 2h TTL)
+    # -----------------------------------------------------------------------
+    def set_answering_oq(
+        self,
+        chat_id: int,
+        filename: str,
+        filepath: str,
+        now: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Persist active open-question answering session for chat_id."""
+        created_at = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO answering_oq (chat_id, filename, filepath, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    filename = excluded.filename,
+                    filepath = excluded.filepath,
+                    created_at = excluded.created_at
+                """,
+                (int(chat_id), filename, filepath, created_at),
+            )
+        return {
+            "chat_id": int(chat_id),
+            "filename": filename,
+            "filepath": filepath,
+            "created_at": created_at,
+        }
+
+    def get_answering_oq(
+        self,
+        chat_id: int,
+        now: datetime.datetime | None = None,
+        ttl_seconds: int = 7200,
+    ) -> dict[str, Any] | None:
+        """Return active answering_oq for chat_id if within ttl_seconds; otherwise delete and return None."""
+        current = now.astimezone(SG_TZ) if now else now_sg()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT chat_id, filename, filepath, created_at FROM answering_oq WHERE chat_id = ?",
+                (int(chat_id),),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                created_dt = datetime.datetime.fromisoformat(row["created_at"])
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=SG_TZ)
+            except Exception:
+                conn.execute("DELETE FROM answering_oq WHERE chat_id = ?", (int(chat_id),))
+                return None
+
+            if (current - created_dt).total_seconds() >= ttl_seconds:
+                conn.execute("DELETE FROM answering_oq WHERE chat_id = ?", (int(chat_id),))
+                return None
+            return dict(row)
+
+    def clear_answering_oq(self, chat_id: int) -> None:
+        """Clear persisted answering_oq session for chat_id."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM answering_oq WHERE chat_id = ?", (int(chat_id),))
 
     def get_cadence_state(self) -> dict[str, Any]:
         """Return current push cadence state ({mode, updated_at, reduced_notice_pending})."""

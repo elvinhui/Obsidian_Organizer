@@ -814,7 +814,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
         
-    oq_pick = context.user_data.get('answering_oq')
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    if _is_quiz_inflight(chat_id):
+        await update.message.reply_text("⏳ 正在为你出题，请等题目出来后再回答哦。")
+        return
+
+    oq_pick = await _get_active_answering_oq(chat_id, context)
     if oq_pick:
         await update.message.reply_text("⏳ 正在将您的回答归档到知识库...")
         try:
@@ -822,7 +827,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             success = await asyncio.to_thread(save_answer, oq_pick, text, habit_store)
             if success:
                 await update.message.reply_text("✅ 回答已记录，该笔记状态已更新为「已回答」。")
-                context.user_data.pop('answering_oq', None)
+                _clear_active_answering_oq(chat_id, context)
             else:
                 await update.message.reply_text("❌ 保存失败，请查看服务器日志。")
         except Exception as e:
@@ -1125,6 +1130,11 @@ async def habit_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 @require_authorized
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles voice messages."""
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    if _is_quiz_inflight(chat_id):
+        await update.message.reply_text("⏳ 正在为你出题，请等题目出来后再发语音回答哦。")
+        return
+
     voice = update.message.voice
     file_id = voice.file_id
     
@@ -1144,14 +1154,18 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.info(f"Voice transcription completed (len={len(transcript)})")
 
         # Phase 2.5.2: If user is answering an open question, save voice transcript as the answer
-        oq_pick = context.user_data.get("answering_oq")
+        if _is_quiz_inflight(chat_id):
+            await update.message.reply_text("⏳ 正在为你出题，请等题目出来后再发语音回答哦。")
+            return
+
+        oq_pick = await _get_active_answering_oq(chat_id, context)
         if oq_pick:
             await update.message.reply_text(f"🎙️ 听写完成：\n{transcript}\n\n⏳ 正在将您的语音回答归档到知识库...")
             from open_questions import save_answer
             success = await asyncio.to_thread(save_answer, oq_pick, transcript, habit_store)
             if success:
                 await update.message.reply_text("✅ 语音回答已记录，该笔记状态已更新为「已回答」。")
-                context.user_data.pop("answering_oq", None)
+                _clear_active_answering_oq(chat_id, context)
             else:
                 await update.message.reply_text("❌ 保存失败，请查看服务器日志。")
             return
@@ -1403,8 +1417,99 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
 
 CARD_QUIZ_INDEX_TIMEOUT_SECONDS = 5.0
 CARD_QUIZ_GENERATE_TIMEOUT_SECONDS = 20.0
+ANSWERING_OQ_TTL_SECONDS = 2 * 3600
 _quiz_inflight_lock = threading.Lock()
 _quiz_inflight_chats: dict[int, threading.Event] = {}
+
+
+def _is_quiz_inflight(chat_id: int) -> bool:
+    """Return True if a quiz lookup/generation is currently in flight for chat_id."""
+    with _quiz_inflight_lock:
+        return chat_id in _quiz_inflight_chats
+
+
+def _set_active_answering_oq(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    pick_data: dict,
+) -> None:
+    """Persist answering_oq to habit.db (survives bot restart, 2h TTL) and mirror to user_data."""
+    context.user_data["answering_oq"] = pick_data
+    filename = str(pick_data.get("filename") or "").strip()
+    filepath = str(pick_data.get("filepath") or "").strip()
+    if chat_id and filename and filepath:
+        habit_store.set_answering_oq(chat_id, filename, filepath, now=now_sg())
+
+
+def _clear_active_answering_oq(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Clear answering_oq from both user_data and habit.db."""
+    context.user_data.pop("answering_oq", None)
+    if chat_id:
+        habit_store.clear_answering_oq(chat_id)
+
+
+def _load_answering_oq_sync(chat_id: int, cached_pick: dict | None = None) -> dict | None:
+    """Resolve active answering_oq from habit.db (enforcing 2h TTL) and load file content if needed."""
+    if not chat_id:
+        return None
+    record = habit_store.get_answering_oq(
+        chat_id,
+        now=now_sg(),
+        ttl_seconds=ANSWERING_OQ_TTL_SECONDS,
+    )
+    if not record:
+        return None
+
+    if (
+        cached_pick
+        and cached_pick.get("filename") == record["filename"]
+        and cached_pick.get("filepath") == record["filepath"]
+        and cached_pick.get("full_content")
+    ):
+        return cached_pick
+
+    filepath = record["filepath"]
+    filename = record["filename"]
+    if not os.path.isfile(filepath):
+        from open_questions import get_open_questions_dir
+        alt = os.path.join(get_open_questions_dir(OBSIDIAN_BASE_PATH), filename)
+        if os.path.isfile(alt):
+            filepath = alt
+        else:
+            logger.warning(f"Persisted answering_oq file missing on disk: {filepath}")
+            habit_store.clear_answering_oq(chat_id)
+            return None
+
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception as e:
+        logger.error(f"Failed to read persisted answering_oq file {filepath}: {e}")
+        return None
+
+    from open_questions import _build_pick_data
+    return _build_pick_data(
+        filename=filename,
+        filepath=filepath,
+        content=content,
+        base_path=OBSIDIAN_BASE_PATH,
+        allow_legacy_fallback=False,
+    )
+
+
+async def _get_active_answering_oq(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> dict | None:
+    """Get non-expired answering_oq pick_data; cleans up stale in-memory state if expired."""
+    cached = context.user_data.get("answering_oq")
+    pick_data = await asyncio.to_thread(_load_answering_oq_sync, chat_id, cached)
+    if pick_data is None:
+        context.user_data.pop("answering_oq", None)
+    return pick_data
 
 
 def _try_acquire_quiz_slot(chat_id: int) -> threading.Event | None:
@@ -1642,7 +1747,7 @@ async def card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
                 if pick_data:
                     context.bot_data["oq_latest_pick"] = pick_data
-                    context.user_data["answering_oq"] = pick_data
+                    _set_active_answering_oq(chat_id, context, pick_data)
                     await query.message.reply_text(
                         format_open_question_html(pick_data)
                         + "\n\n<i>（直接打字或发语音即可归档回答）</i>",
@@ -1674,12 +1779,14 @@ async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     data = query.data or ""
 
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+
     if data.startswith("answer_oq"):
         await query.answer()
         if "oq_latest_pick" not in context.bot_data:
             await query.message.reply_text("❌ 题目已过期或丢失。")
             return
-        context.user_data['answering_oq'] = context.bot_data["oq_latest_pick"]
+        _set_active_answering_oq(chat_id, context, context.bot_data["oq_latest_pick"])
         await query.message.reply_text("👇 请直接打字或发语音输入您的回答（建议不超过 3 句话）：")
         return
 
@@ -1691,6 +1798,9 @@ async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         from open_questions import skip_question
         ok = await asyncio.to_thread(skip_question, pick_data, habit_store)
         if ok:
+            active_rec = habit_store.get_answering_oq(chat_id, now=now_sg(), ttl_seconds=ANSWERING_OQ_TTL_SECONDS) if chat_id else None
+            if active_rec and active_rec.get("filename") == pick_data.get("filename"):
+                _clear_active_answering_oq(chat_id, context)
             await query.answer("🙈 已跳过该题，后续不再抽到")
             try:
                 await query.edit_message_text("🙈 已跳过这道开放性思考题，后续不再重复抽取。")
@@ -1717,6 +1827,8 @@ async def oq_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("🎉 没有更多可抽取的已读卡片思考题啦！")
             return
         context.bot_data["oq_latest_pick"] = new_pick
+        if chat_id and habit_store.get_answering_oq(chat_id, now=now_sg(), ttl_seconds=ANSWERING_OQ_TTL_SECONDS):
+            _set_active_answering_oq(chat_id, context, new_pick)
         try:
             await query.edit_message_text(
                 format_open_question_html(new_pick),
