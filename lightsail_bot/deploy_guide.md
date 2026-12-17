@@ -1,6 +1,6 @@
 # 🚀 Obsidian AI Brain - Telegram Bots 部署指南 (AWS Lightsail)
 
-这份指南将教你如何将写好的 `telegram_bot.py` (碎片收件箱) 和 `debugger_bot.py` (认知调试器) 部署到 AWS Lightsail (Ubuntu/Debian)，并挂载你的 Google Drive 以实现实时写入。
+这份指南将教你如何将统一的 `telegram_bot.py`（`obsidiancrawler`，已整合碎片收件箱与原 `debugger_bot.py` 的 `/debug`、`/court`、`/route` 功能）部署到 AWS Lightsail (Ubuntu/Debian)，并挂载你的 Google Drive 以实现实时写入。
 
 ## 1. 挂载 Google Drive (rclone)
 
@@ -70,16 +70,16 @@
    pip install -r requirements.txt
    ```
 3. 检查 `.env` 文件，确保配置无误：
-   - `TELEGRAM_BOT_TOKEN` : 碎片收件箱 Bot 的 token
-   - `SOCRATES_BOT_TOKEN` : 苏格拉底教练 Bot 的 token
+   - `TELEGRAM_BOT_TOKEN` : 统一 Bot（`obsidiancrawler`）的 token（原 `SOCRATES_BOT_TOKEN` 已废弃，不再需要）
+   - `TELEGRAM_CHAT_ID` : 允许访问的白名单 Chat ID
    - `GEMINI_API_KEY` : 你的 Gemini API 密钥
    - `INBOX_DIR` : 路径正确（例如 `/mnt/gdrive/Obsidian/Knowledge Base/00 Inbox (收件箱)`）
 
 ## 3. 设置守护进程运行 (systemd)
 
-我们需要将两个 Bot 分别注册为独立的系统服务，这样它们互不干扰，断开 SSH 也能一直运行且开机自启。
+所有 Bot 功能（收件箱、习惯打卡、卡片推送，以及原 `debugger_bot.py` 的 `/debug`、`/court`、`/route`）已统一到单一服务 `telegram_bot.service`。
 
-### 3.1 碎片收件箱 Bot (`telegram_bot.service`)
+### 3.1 统一 Bot (`telegram_bot.service`)
    ```bash
    sudo nano /etc/systemd/system/telegram_bot.service
    ```
@@ -101,46 +101,26 @@
    WantedBy=multi-user.target
    ```
 
-### 3.2 苏格拉底认知教练 Bot (`debugger_bot.service`)
+### 3.2 停用旧的 `debugger_bot.service`（已合入 `telegram_bot.py`）
+`debugger_bot.py` 已删除，其 `/debug`、`/court`、`/route` 功能已迁入 `telegram_bot.py`（`obsidiancrawler`）。如果服务器上此前部署过 `debugger_bot.service`，请务必停用并移除：
    ```bash
-   sudo nano /etc/systemd/system/debugger_bot.service
-   ```
-   填入：
-   ```ini
-   [Unit]
-   Description=Obsidian Socrates Coach Bot
-   After=network.target rclone.service
-
-   [Service]
-   Type=simple
-   User=ubuntu
-   WorkingDirectory=/home/ubuntu/lightsail_bot
-   ExecStart=/home/ubuntu/lightsail_bot/venv/bin/python debugger_bot.py
-   Restart=always
-   RestartSec=10
-
-   [Install]
-   WantedBy=multi-user.target
+   sudo systemctl stop debugger_bot
+   sudo systemctl disable debugger_bot
+   sudo rm -f /etc/systemd/system/debugger_bot.service
+   sudo systemctl daemon-reload
    ```
 
-### 3.3 启动所有服务
+### 3.3 启动服务
    ```bash
    sudo systemctl daemon-reload
-   # 启动旧的收件箱 Bot
    sudo systemctl enable telegram_bot
-   sudo systemctl start telegram_bot
-   # 启动新的苏格拉底 Bot
-   sudo systemctl enable debugger_bot
-   sudo systemctl start debugger_bot
+   sudo systemctl restart telegram_bot
    ```
 
 ## 4. 检查状态
 
-查看 Bot 运行日志，如果没有报错，去 Telegram 给它们发条消息测试吧！
+查看 Bot 运行日志，如果没有报错，去 Telegram 给它发条消息（或测试 `/debug`、`/court`、`/route`）吧！
 ```bash
-# 查看收件箱 Bot 日志
+# 查看统一 Bot 日志
 sudo journalctl -u telegram_bot -f
-
-# 查看苏格拉底 Bot 日志
-sudo journalctl -u debugger_bot -f
 ```

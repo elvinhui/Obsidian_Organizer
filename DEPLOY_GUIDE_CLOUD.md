@@ -174,3 +174,10 @@ python src/run_daily.py
 # 查看当天的 AI Brain 日志
 tail -f "AI brain log/$(date +%Y-%m-%d).log"
 ```
+
+> ⚠️ **旧服务停用提醒**：原 `lightsail_bot/debugger_bot.py`（`/debug`、`/court`、`/route`）已统一迁入 `lightsail_bot/telegram_bot.py`（`obsidiancrawler`）。若云端服务器曾启用过 `debugger_bot.service`，请执行以下操作停用并清理：
+> ```bash
+> sudo systemctl disable --now debugger_bot
+> sudo rm -f /etc/systemd/system/debugger_bot.service
+> sudo systemctl daemon-reload
+> ```

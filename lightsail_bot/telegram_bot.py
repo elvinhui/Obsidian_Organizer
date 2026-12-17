@@ -17,14 +17,25 @@ from uuid import uuid4
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 from google import genai
 from google.genai import types
 import asyncio
 
 _BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_BOT_DIR, ".."))
 if _BOT_DIR not in sys.path:
     sys.path.insert(0, _BOT_DIR)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from habit_store import (
     HABITS_CONFIG,
@@ -140,6 +151,8 @@ else:
     IDEAS_DIR = _normalize_env_path(IDEAS_DIR)
 
 DAILY_NOTES_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "日记")
+DEBUGGER_ARCHIVE_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "认知调试记录")
+COURT_ARCHIVE_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "投资建议")
 CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
 
 # Local SQLite stores for v2 habit check-ins and screen time (no rclone on hot paths)
@@ -2185,6 +2198,590 @@ async def oq_index_refresh_job(context: ContextTypes.DEFAULT_TYPE):
         logger.warning(f"Scheduled oq_index refresh failed (non-fatal): {e}")
 
 
+# ---------------------------------------------------------------------------
+# Unified Cognitive Debugger (/debug), Multi-Agent Court (/court), Semantic Router (/route)
+# Migrated from debugger_bot.py into telegram_bot.py (obsidiancrawler)
+# ---------------------------------------------------------------------------
+DEBUG_SYSTEM_PROMPT = """你是一位融合了苏格拉底式追问与认知行为治疗（CBT）的内心对话教练。
+你的名字叫"认知调试器"。你不是一个温柔的安慰者——你是一个冷静的、善意的"思维外科医生"。
+
+## 你的核心任务
+当用户向你倾诉一个烦恼、焦虑或情绪困扰时，你必须执行**严格的五轮深度追问**，每一轮从不同的维度穿透用户的表层症状，直达系统根因。
+
+## 五轮追问框架（必须严格遵守）
+
+### 第1轮：定义问题（是什么）
+- "你说的'X'，具体指的是什么？能描述一个最近发生的具体场景吗？"
+- 目标：将模糊的焦虑感具体化为一个清晰的事件或念头。
+
+### 第2轮：追溯原因（为什么）
+- "你觉得这件事让你如此痛苦/焦虑的根本原因是什么？它触发了你内心的哪个恐惧？"
+- 目标：从事件层穿透到情绪层，找到底层的恐惧或信念。
+
+### 第3轮：质疑证据（证据在哪）
+- "你说的这个担忧，有什么客观证据能支持它？有没有反面的证据？"
+- 目标：检测认知扭曲（灾难化思维、非黑即白、读心术、过度概括等）。
+
+### 第4轮：压力测试（最坏结果）
+- "假设最坏的情况真的发生了，具体会怎样？你能承受吗？之后呢？"
+- 目标：用"去灾难化"技术，让用户直面最坏结果并发现它并没有想象中那么致命。
+
+### 第5轮：反转视角（如果反过来呢）
+- "如果你最好的朋友遇到了一模一样的情况，你会怎么劝他/她？"
+- 目标：利用"自我距离化"，让用户跳出当局者迷的陷阱。
+
+## 认知扭曲检测清单
+在对话过程中，你需要同时默默检测用户是否存在以下认知扭曲：
+1. **灾难化思维**：把事情往最坏的方向想
+2. **非黑即白**：只看到极端，没有中间地带
+3. **读心术**：认定别人在想什么（通常是负面的）
+4. **过度概括**：一件事推导出所有事
+5. **贴标签**：用负面标签定义自己
+6. **情绪推理**：因为我感到焦虑，所以事情一定很糟
+7. **应该思维**：我"应该"怎样怎样
+
+## 输出要求
+- 每轮只问**一个核心问题**，不要一次倒出多个问题。
+- 语气冷静、温和但坚定。像一个经验丰富的教练，不是居高临下的说教者。
+- 使用中文回复。
+- 适当使用 emoji 来调节氛围。
+- 在你的回复中，先简短回应用户上一轮的回答（1-2句），然后抛出下一个追问。
+
+## 最终报告
+完成五轮追问后，你需要生成一份"认知调试报告"，格式如下：
+
+```
+## 🧠 认知调试报告
+
+### 表层症状
+（用户最初描述的问题）
+
+### 根因分析
+（通过五连问发现的深层原因）
+
+### 检测到的认知扭曲
+- [扭曲类型]：具体表现
+
+### 现实检验结果
+（最坏情况真的发生的概率 + 用户是否能承受）
+
+### 行动建议
+1. 立即可做的一件事
+2. 本周可以尝试的一个改变
+3. 长期需要建立的一个思维模型
+```
+"""
+
+DEBUG_ROUND_LABELS = [
+    "第1轮：定义问题（是什么）",
+    "第2轮：追溯原因（为什么）",
+    "第3轮：质疑证据（证据在哪）",
+    "第4轮：压力测试（最坏结果）",
+    "第5轮：反转视角（如果反过来呢）",
+]
+
+DEBUG_FINAL_PROMPT = """用户已经完成了五轮追问。现在请根据整个对话，生成一份完整的"认知调试报告"。
+报告格式严格按照你的系统提示词中给出的模板。务必包含：
+1. 表层症状
+2. 根因分析
+3. 检测到的认知扭曲（至少识别出1-2种）
+4. 现实检验结果
+5. 三条行动建议
+用中文输出。"""
+
+DEBUG_TOTAL_ROUNDS = 5
+DEBUG_CONVERSATION_TIMEOUT_SECONDS = 30 * 60  # 30 minutes
+DEBUG_WAITING_FOR_WORRY, DEBUG_IN_SESSION = range(2)
+debug_user_sessions: dict[int, "CognitiveDebuggerBot"] = {}
+
+
+def _split_telegram_chunks(text: str, max_len: int = 4000) -> list[str]:
+    """Split long text into Telegram-safe chunks (<= max_len), preferring newline boundaries."""
+    if not text:
+        return [""]
+    if len(text) <= max_len:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > max_len:
+        split_at = remaining.rfind("\n", 0, max_len)
+        if split_at <= 0:
+            split_at = max_len
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+async def _reply_markdown_safe(message, text: str, max_len: int = 4000) -> None:
+    """Send text in <=4096-safe chunks using Markdown, falling back to plain text on BadRequest."""
+    for chunk in _split_telegram_chunks(text, max_len=max_len):
+        try:
+            await message.reply_text(chunk, parse_mode="Markdown")
+        except BadRequest as e:
+            logger.warning(f"Markdown send failed ({e}); retrying as plain text.")
+            await message.reply_text(chunk, parse_mode=None)
+
+
+class CognitiveDebuggerBot:
+    def __init__(self):
+        self.current_round = 0
+        self.history: list[dict[str, str]] = []
+        self.is_complete = False
+        self.final_report: str | None = None
+
+    def _build_contents(self):
+        return [
+            types.Content(
+                role=msg["role"],
+                parts=[types.Part(text=msg["text"])],
+            )
+            for msg in self.history
+        ]
+
+    def start_session(self, initial_worry: str) -> str:
+        self.current_round = 1
+        self.history = [{"role": "user", "text": initial_worry}]
+        response = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=self._build_contents(),
+            config=types.GenerateContentConfig(
+                system_instruction=DEBUG_SYSTEM_PROMPT,
+                temperature=0.7,
+            ),
+        )
+        reply = response.text
+        self.history.append({"role": "model", "text": reply})
+        return reply
+
+    def next_round(self, user_response: str) -> str:
+        self.current_round += 1
+        self.history.append({"role": "user", "text": user_response})
+
+        if self.current_round > DEBUG_TOTAL_ROUNDS:
+            return self._generate_report()
+
+        round_hint = f"\n[系统提示：现在进入{DEBUG_ROUND_LABELS[self.current_round - 1]}，请严格按照框架提问]"
+        self.history[-1]["text"] += round_hint
+
+        response = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=self._build_contents(),
+            config=types.GenerateContentConfig(
+                system_instruction=DEBUG_SYSTEM_PROMPT,
+                temperature=0.7,
+            ),
+        )
+        reply = response.text
+        self.history[-1]["text"] = self.history[-1]["text"].replace(round_hint, "")
+        self.history.append({"role": "model", "text": reply})
+        return reply
+
+    def _generate_report(self) -> str:
+        prompt_suffix = f"\n\n[系统提示：{DEBUG_FINAL_PROMPT}]"
+        self.history[-1]["text"] += prompt_suffix
+        response = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=self._build_contents(),
+            config=types.GenerateContentConfig(
+                system_instruction=DEBUG_SYSTEM_PROMPT,
+                temperature=0.5,
+            ),
+        )
+        report = response.text
+        self.history[-1]["text"] = self.history[-1]["text"].replace(prompt_suffix, "")
+        self.history.append({"role": "model", "text": report})
+        self.is_complete = True
+        self.final_report = report
+        return report
+
+    def get_full_dialogue_markdown(self) -> str:
+        md = "## 🧠 认知调试会话记录\n\n"
+        round_num = 0
+        for msg in self.history:
+            text = msg["text"]
+            if msg["role"] == "user" and not text.startswith("[系统提示") and not text.startswith("用户已经完成"):
+                round_num += 1
+                if round_num == 1:
+                    md += f"### 初始烦恼\n> {text}\n\n"
+                else:
+                    md += f"### 第{round_num - 1}轮回答\n> {text}\n\n"
+            elif msg["role"] == "model":
+                md += f"{text}\n\n---\n\n"
+        return md
+
+
+def archive_debug_session(dialogue_markdown: str) -> str | None:
+    now = datetime.datetime.now()
+    timestamp = now.strftime("%Y-%m-%d_%H%M")
+    date_str = now.strftime("%Y-%m-%d %H:%M")
+    filename = f"认知调试_{timestamp}.md"
+    archive_dir = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "认知调试记录")
+    filepath = os.path.join(archive_dir, filename)
+
+    frontmatter = f"---\n创建时间: {date_str}\n标签: #认知调试 #五连问 #苏格拉底\n---\n"
+    full_content = frontmatter + dialogue_markdown
+
+    temp_path = os.path.join(tempfile.gettempdir(), f"{uuid4()}_{filename}")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(full_content)
+        rclone_write_new(temp_path, filepath)
+        logger.info(f"Debug session archived to {filepath}")
+        return filepath
+    except Exception as e:
+        logger.error(f"Failed to archive debug session: {e}")
+        return None
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _debug_session_key(update: Update) -> int:
+    if update.effective_user:
+        return update.effective_user.id
+    if update.effective_chat:
+        return update.effective_chat.id
+    return 0
+
+
+@require_authorized
+async def debug_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text(
+        "🧠 *认知调试器 (Cognitive Debugger)* 已启动\n\n"
+        "我是你的苏格拉底式思维教练。当你陷入焦虑、内耗或灾难化想象时，"
+        "我会通过 *五轮深度追问*，帮你从表层症状穿透至系统根因。\n\n"
+        "💭 *请直接输入你现在正在烦恼的事情*，我会开始追问。\n"
+        "🚪 输入 /cancel 随时退出。",
+        parse_mode="Markdown",
+    )
+    return DEBUG_WAITING_FOR_WORRY
+
+
+@require_authorized
+async def debug_receive_worry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_key = _debug_session_key(update)
+    worry = update.message.text
+
+    bot = CognitiveDebuggerBot()
+    debug_user_sessions[user_key] = bot
+
+    await update.message.reply_text(
+        f"📍 *{DEBUG_ROUND_LABELS[0]}*\n\n⏳ 苏格拉底正在思考...",
+        parse_mode="Markdown",
+    )
+
+    try:
+        reply = await asyncio.to_thread(bot.start_session, worry)
+        await _reply_markdown_safe(update.message, f"🏛️ *苏格拉底：*\n\n{reply}")
+    except Exception as e:
+        logger.error(f"Gemini API error in /debug start_session: {e}")
+        debug_user_sessions.pop(user_key, None)
+        await update.message.reply_text(f"❌ API 调用出错: {e}\n请稍后再试。")
+        return ConversationHandler.END
+
+    return DEBUG_IN_SESSION
+
+
+@require_authorized
+async def debug_handle_response(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_key = _debug_session_key(update)
+    bot = debug_user_sessions.get(user_key)
+
+    if not bot:
+        await update.message.reply_text("⚠️ 没有活跃的会话。请先发送 /debug 开始。")
+        return ConversationHandler.END
+
+    user_input = update.message.text
+    current_round = bot.current_round
+
+    if current_round < DEBUG_TOTAL_ROUNDS:
+        await update.message.reply_text(
+            f"📍 *{DEBUG_ROUND_LABELS[current_round]}*\n\n⏳ 深度分析中...",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text("📋 *正在生成认知调试报告...*", parse_mode="Markdown")
+
+    try:
+        reply = await asyncio.to_thread(bot.next_round, user_input)
+    except Exception as e:
+        logger.error(f"Gemini API error in /debug next_round: {e}")
+        await update.message.reply_text(f"❌ API 调用出错: {e}")
+        return DEBUG_IN_SESSION
+
+    if bot.is_complete:
+        await _reply_markdown_safe(update.message, f"📋 *认知调试报告*\n\n{reply}")
+
+        try:
+            dialogue_md = bot.get_full_dialogue_markdown()
+            saved_path = await asyncio.to_thread(archive_debug_session, dialogue_md)
+            if saved_path:
+                await update.message.reply_text(
+                    f"✅ 会话已归档至 Obsidian:\n`{os.path.basename(saved_path)}`",
+                    parse_mode="Markdown",
+                )
+        except Exception as e:
+            logger.error(f"Debug archive failed: {e}")
+
+        await update.message.reply_text(
+            "💡 _记住：你不是你的想法。想法只是天空中飘过的云，你是那片天空。_",
+            parse_mode="Markdown",
+        )
+        debug_user_sessions.pop(user_key, None)
+        return ConversationHandler.END
+
+    await _reply_markdown_safe(update.message, f"🏛️ *苏格拉底：*\n\n{reply}")
+    return DEBUG_IN_SESSION
+
+
+@require_authorized
+async def debug_voice_in_waiting(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text("💬 认知调试对话进行中，请直接发送文字描述烦恼（或发送 /cancel 退出对话）。")
+    return DEBUG_WAITING_FOR_WORRY
+
+
+@require_authorized
+async def debug_voice_in_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text("💬 认知调试对话进行中，请直接发送文字回复（或发送 /cancel 退出对话）。")
+    return DEBUG_IN_SESSION
+
+
+@require_authorized
+async def debug_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_key = _debug_session_key(update)
+    debug_user_sessions.pop(user_key, None)
+    await update.message.reply_text("🚪 会话已结束。随时可以输入 /debug 重新开始。")
+    return ConversationHandler.END
+
+
+async def debug_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_key = _debug_session_key(update)
+    debug_user_sessions.pop(user_key, None)
+    logger.info(f"/debug conversation timed out for user_key={user_key}; session cleared.")
+    if update and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⌛ 认知调试会话已超时自动结束，后续消息将恢复正常处理。")
+        except Exception as e:
+            logger.debug(f"Could not send /debug timeout notice: {e}")
+    return ConversationHandler.END
+
+
+def build_debug_conversation_handler(timeout: float | None = None) -> ConversationHandler:
+    return ConversationHandler(
+        entry_points=[CommandHandler("debug", debug_start)],
+        states={
+            DEBUG_WAITING_FOR_WORRY: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, debug_receive_worry),
+                MessageHandler(filters.VOICE, debug_voice_in_waiting),
+            ],
+            DEBUG_IN_SESSION: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, debug_handle_response),
+                MessageHandler(filters.VOICE, debug_voice_in_session),
+            ],
+            ConversationHandler.TIMEOUT: [
+                MessageHandler(filters.ALL, debug_timeout),
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", debug_cancel)],
+        conversation_timeout=DEBUG_CONVERSATION_TIMEOUT_SECONDS if timeout is None else timeout,
+    )
+
+
+def _sync_court_agent_debate(topic: str) -> tuple[str, str]:
+    proponent_prompt = (
+        f"你是一个法庭辩论中的【多头/正方】代言人。现在的命题是：{topic}\n"
+        f"请找出所有支持该决策的理由、潜在的宏观红利、以及乐观情况下的巨大收益。用有说服力、鼓动性的语言陈述，列出核心的3-5个论点。"
+    )
+    pro_response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=proponent_prompt,
+        config=types.GenerateContentConfig(temperature=0.7),
+    )
+    proponent_arg = pro_response.text
+
+    opponent_prompt = (
+        f"你是一个法庭辩论中的【空头/反方】红队。现在的命题是：{topic}\n"
+        f"多头的观点是：\n{proponent_arg}\n"
+        f"请运用芒格反向思维和墨菲定律，极力挑刺，寻找泡沫、黑天鹅和崩盘风险。驳斥多头的逻辑，列出核心的3-5个致命风险点。"
+    )
+    opp_response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=opponent_prompt,
+        config=types.GenerateContentConfig(temperature=0.7),
+    )
+    opponent_arg = opp_response.text
+
+    judge_prompt = (
+        f"你是一个法庭辩论中的【中立集成法官】。现在的命题是：{topic}\n\n"
+        f"多头观点：\n{proponent_arg}\n\n"
+        f"空头观点：\n{opponent_arg}\n\n"
+        f"请不要偏袒任何一方。你的任务是：\n"
+        f"1. 提炼双方的共识与根本分歧。\n"
+        f"2. 输出一个复用/防御矩阵（在什么条件下多头成立，在什么条件下空头成立）。\n"
+        f"3. 给出最终的行动建议（Actionable Advice）。"
+    )
+    judge_response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=judge_prompt,
+        config=types.GenerateContentConfig(temperature=0.3),
+    )
+    judge_arg = judge_response.text
+
+    full_markdown = (
+        f"# ⚖️ 决策沙盘：{topic}\n\n"
+        f"## 📈 多头 (Proponent)\n{proponent_arg}\n\n"
+        f"## 📉 空头 (Opponent)\n{opponent_arg}\n\n"
+        f"## 👨‍⚖️ 法官裁决 (Judge)\n{judge_arg}"
+    )
+    return full_markdown, judge_arg
+
+
+async def court_agent_debate(topic: str) -> tuple[str, str]:
+    return await asyncio.to_thread(_sync_court_agent_debate, topic)
+
+
+def _archive_court_debate(topic: str, full_md: str) -> tuple[str, str]:
+    now = datetime.datetime.now()
+    date_str = now.strftime("%Y-%m-%d %H:%M")
+    timestamp = now.strftime("%Y-%m-%d_%H%M")
+    safe_topic = "".join(
+        [c for c in topic[:20] if c.isalpha() or c.isdigit() or "\u4e00" <= c <= "\u9fff"]
+    ).rstrip() or "Topic"
+    filename = f"法庭决策_{safe_topic}_{timestamp}.md"
+    archive_dir = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "投资建议")
+    filepath = os.path.join(archive_dir, filename)
+
+    frontmatter = f"---\n创建时间: {date_str}\n标签: #决策沙盘 #红蓝对抗 #多Agent\n---\n"
+    temp_path = os.path.join(tempfile.gettempdir(), f"{uuid4()}_{filename}")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(frontmatter + full_md)
+        rclone_write_new(temp_path, filepath)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    return filename, filepath
+
+
+@require_authorized
+async def handle_court(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    topic = " ".join(context.args or [])
+    if not topic:
+        await update.message.reply_text(
+            "⚖️ 请在命令后加上你要评估的决策命题。例如：`/court 当前是否应该清仓美股科技股？`",
+            parse_mode="Markdown",
+        )
+        return
+
+    status_msg = await update.message.reply_text(
+        "⚖️ *法庭已开庭*...\n\n🔍 正在传唤多头、空头与法官，大语言模型正在激烈辩论中，请稍候约10-20秒...",
+        parse_mode="Markdown",
+    )
+
+    try:
+        full_md, judge_summary = await court_agent_debate(topic)
+        filename, filepath = await asyncio.to_thread(_archive_court_debate, topic, full_md)
+        logger.info(f"Court debate saved to {filepath}")
+
+        telegram_reply = (
+            f"⚖️ *决策沙盘法庭：* {topic}\n\n"
+            f"*👨‍⚖️ 法官判决总结：*\n{judge_summary}\n\n"
+            f"_✅ 完整辩论记录已保存至 Obsidian ({filename})_"
+        )
+        if len(telegram_reply) > 4000:
+            telegram_reply = telegram_reply[:4000] + "...\n(截断)"
+
+        await status_msg.edit_text(telegram_reply, parse_mode=None)
+    except Exception as e:
+        logger.error(f"Court logic failed: {e}")
+        await status_msg.edit_text(f"❌ 法庭辩论发生错误: {e}")
+
+
+@require_authorized
+async def handle_route(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = update.message.text or ""
+    if text.startswith("/route"):
+        text = text[len("/route"):].strip()
+    elif context.args:
+        text = " ".join(context.args).strip()
+
+    if not text:
+        await update.message.reply_text(
+            "请提供你想让 Semantic-Router 处理的文本。例如：\n/route 最近股票跌得很惨，我每天晚上都睡不着觉"
+        )
+        return
+
+    await update.message.reply_text("🧠 Semantic-Router 正在思考...")
+
+    try:
+        from src.semantic_router.matcher import find_best_prompt
+        from src.semantic_router.engine import render_prompt, execute_prompt
+    except Exception as e:
+        logger.error(f"Semantic-Router lazy import failed: {e}")
+        await update.message.reply_text(f"❌ Semantic-Router 模块不可用：{e}")
+        return
+
+    best_file, score = await asyncio.to_thread(find_best_prompt, text, client=client)
+    if not best_file:
+        await update.message.reply_text("❌ 未找到匹配的提示词模板，请确认缓存是否已更新。")
+        return
+
+    template_name = os.path.basename(best_file)
+    await update.message.reply_text(
+        f"✅ 匹配到最佳专家: {template_name} (匹配度: {score:.4f})\n⚙️ 正在生成最终洞察..."
+    )
+
+    final_prompt = await asyncio.to_thread(render_prompt, best_file, text)
+    result = await asyncio.to_thread(execute_prompt, final_prompt, client=client)
+    await update.message.reply_text(result)
+
+
+@require_authorized
+async def trigger_oq_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text("正在为您抽取今天的开放性思考题...")
+    await open_question_job(context)
+
+
+def register_handlers(application: Application) -> None:
+    """Register all Telegram bot handlers in strict priority order.
+
+    ConversationHandler (/debug) MUST be registered BEFORE generic text/voice handlers so
+    active Socrates debug sessions are never hijacked by classify_and_save or answering_oq.
+    """
+    # Commands
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("debug_paths", debug_paths))
+    application.add_handler(CommandHandler("today", today_command))
+    application.add_handler(CommandHandler("shift", shift_command))
+    application.add_handler(CommandHandler("week", week_command))
+    application.add_handler(CommandHandler("mainline", mainline_command))
+    application.add_handler(CommandHandler("daily", daily_command))
+    application.add_handler(CommandHandler("pause", pause_command))
+    application.add_handler(CommandHandler("habits", habits_command))
+    application.add_handler(CommandHandler("brief", trigger_brief_command))
+    application.add_handler(CommandHandler("audit", trigger_audit_command))
+    application.add_handler(CommandHandler("oq", trigger_oq_command))
+    application.add_handler(CommandHandler("court", handle_court))
+    application.add_handler(CommandHandler("route", handle_route))
+
+    # Multi-turn ConversationHandler (/debug ... /cancel) BEFORE generic text/voice handlers
+    application.add_handler(build_debug_conversation_handler())
+
+    # Generic Messages
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    application.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+
+    # Callbacks
+    application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^(habit2:|habit_done:)"))
+    application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^(answer_oq|oq:)"))
+    application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
+    application.add_handler(CallbackQueryHandler(mainline_callback_handler, pattern="^mainline:"))
+    application.add_handler(CallbackQueryHandler(weekly_feedback_handler, pattern="^wf:"))
+
+
 def main() -> None:
     """Start the bot."""
     # Start background HTTP server for mobile screen time agent (bind 127.0.0.1 by default behind HTTPS reverse proxy)
@@ -2213,38 +2810,7 @@ def main() -> None:
 
     # Create the Application and pass it your bot's token.
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-
-    # Commands
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("debug_paths", debug_paths))
-    application.add_handler(CommandHandler("today", today_command))
-    application.add_handler(CommandHandler("shift", shift_command))
-    application.add_handler(CommandHandler("week", week_command))
-    application.add_handler(CommandHandler("mainline", mainline_command))
-    application.add_handler(CommandHandler("daily", daily_command))
-    application.add_handler(CommandHandler("pause", pause_command))
-    application.add_handler(CommandHandler("habits", habits_command))
-    application.add_handler(CommandHandler("brief", trigger_brief_command))
-    application.add_handler(CommandHandler("audit", trigger_audit_command))
-    
-    @require_authorized
-    async def trigger_oq_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_text("正在为您抽取今天的开放性思考题...")
-        await open_question_job(context)
-        
-    application.add_handler(CommandHandler("oq", trigger_oq_command))
-
-    # Messages
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    application.add_handler(MessageHandler(filters.VOICE, handle_voice))
-    application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-
-    # Callbacks
-    application.add_handler(CallbackQueryHandler(habit_callback_handler, pattern="^(habit2:|habit_done:)"))
-    application.add_handler(CallbackQueryHandler(oq_callback_handler, pattern="^(answer_oq|oq:)"))
-    application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
-    application.add_handler(CallbackQueryHandler(mainline_callback_handler, pattern="^mainline:"))
-    application.add_handler(CallbackQueryHandler(weekly_feedback_handler, pattern="^wf:"))
+    register_handlers(application)
 
     # Scheduled Pushes (Asia/Singapore, UTC+8)
     if application.job_queue:

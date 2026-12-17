@@ -6,13 +6,14 @@ from dotenv import load_dotenv
 
 CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".prompt_cache.json")
 
-def get_query_embedding(query, api_key=None):
-    if not api_key:
-        load_dotenv()
-        if not os.getenv("GEMINI_API_KEY"):
-            load_dotenv("lightsail_bot/.env")
-        api_key = os.getenv("GEMINI_API_KEY")
-    client = genai.Client(api_key=api_key)
+def get_query_embedding(query, api_key=None, client=None):
+    if client is None:
+        if not api_key:
+            load_dotenv()
+            if not os.getenv("GEMINI_API_KEY"):
+                load_dotenv("lightsail_bot/.env")
+            api_key = os.getenv("GEMINI_API_KEY")
+        client = genai.Client(api_key=api_key)
     response = client.models.embed_content(
         model="models/gemini-embedding-001",
         contents=query
@@ -27,13 +28,14 @@ def cosine_similarity(vec_a, vec_b):
         return 0.0
     return dot_product / (norm_a * norm_b)
 
-def llm_fallback_router(query, cache, api_key=None):
-    if not api_key:
-        load_dotenv()
-        if not os.getenv("GEMINI_API_KEY"):
-            load_dotenv("lightsail_bot/.env")
-        api_key = os.getenv("GEMINI_API_KEY")
-    client = genai.Client(api_key=api_key)
+def llm_fallback_router(query, cache, api_key=None, client=None):
+    if client is None:
+        if not api_key:
+            load_dotenv()
+            if not os.getenv("GEMINI_API_KEY"):
+                load_dotenv("lightsail_bot/.env")
+            api_key = os.getenv("GEMINI_API_KEY")
+        client = genai.Client(api_key=api_key)
     
     options = []
     for filepath, data in cache.items():
@@ -61,7 +63,7 @@ def llm_fallback_router(query, cache, api_key=None):
         print(f"LLM fallback failed: {e}")
     return None, 0.0
 
-def find_best_prompt(query, api_key=None):
+def find_best_prompt(query, api_key=None, client=None):
     if not os.path.exists(CACHE_FILE):
         return None, 0.0
         
@@ -72,7 +74,7 @@ def find_best_prompt(query, api_key=None):
         return None, 0.0
         
     try:
-        query_vec = np.array(get_query_embedding(query, api_key=api_key))
+        query_vec = np.array(get_query_embedding(query, api_key=api_key, client=client))
         
         best_filepath = None
         best_score = -1.0
@@ -89,7 +91,7 @@ def find_best_prompt(query, api_key=None):
         return best_filepath, best_score
     except Exception as e:
         print(f"Embedding failed ({e}), falling back to LLM router...")
-        return llm_fallback_router(query, cache, api_key=api_key)
+        return llm_fallback_router(query, cache, api_key=api_key, client=client)
 
 if __name__ == "__main__":
     import sys
