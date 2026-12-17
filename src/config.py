@@ -60,6 +60,14 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
+HARD_MAX_DAILY_REVIEWS = 1
+
+
+def clamp_max_daily_reviews(raw_val: int) -> int:
+    """Hard-clamp daily review cap to [1, HARD_MAX_DAILY_REVIEWS] so misconfigured env never floods."""
+    return min(HARD_MAX_DAILY_REVIEWS, max(1, int(raw_val)))
+
+
 def get_pipeline_config() -> dict:
     """Read current v2 pipeline switches from environment (supports runtime override in tests)."""
     return {
@@ -73,8 +81,76 @@ def get_pipeline_config() -> dict:
         "skill_merger_interval_days": env_int("SKILL_MERGER_INTERVAL_DAYS", 14),
         "auto_linker_interval_days": env_int("AUTO_LINKER_INTERVAL_DAYS", 7),
         "polar_star_interval_days": env_int("POLAR_STAR_INTERVAL_DAYS", 7),
-        "max_daily_reviews": env_int("MAX_DAILY_REVIEWS", 1),
+        "max_daily_reviews": clamp_max_daily_reviews(env_int("MAX_DAILY_REVIEWS", 1)),
     }
+
+
+def _resolve_git_commit() -> str:
+    import subprocess
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _resolve_bot_username(resolve_remote: bool = True) -> str:
+    env_name = (os.getenv("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@")
+    if env_name:
+        return env_name
+    if not resolve_remote or os.getenv("PYTEST_CURRENT_TEST"):
+        return "unknown"
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        return "unconfigured"
+    try:
+        import requests
+        resp = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            uname = ((data.get("result") or {}).get("username") or "").strip()
+            if uname:
+                return uname
+    except Exception:
+        pass
+    return "unknown"
+
+
+def get_startup_config_summary(resolve_bot_username: bool = True) -> dict:
+    """Return startup diagnostic config summary for logging."""
+    raw_reviews = env_int("MAX_DAILY_REVIEWS", 1)
+    effective_reviews = clamp_max_daily_reviews(raw_reviews)
+    return {
+        "bot_username": _resolve_bot_username(resolve_remote=resolve_bot_username),
+        "max_daily_reviews": effective_reviews,
+        "raw_max_daily_reviews": raw_reviews,
+        "push_new_card_auto": env_bool("PUSH_NEW_CARD_AUTO", False),
+        "git_commit": _resolve_git_commit(),
+    }
+
+
+def format_startup_config_summary(resolve_bot_username: bool = True) -> str:
+    s = get_startup_config_summary(resolve_bot_username=resolve_bot_username)
+    cap_desc = (
+        f"{s['max_daily_reviews']} (env={s['raw_max_daily_reviews']} clamped)"
+        if s["raw_max_daily_reviews"] != s["max_daily_reviews"]
+        else str(s["max_daily_reviews"])
+    )
+    return (
+        f"🚀 Startup config | bot=@{s['bot_username']} | "
+        f"MAX_DAILY_REVIEWS={cap_desc} | "
+        f"PUSH_NEW_CARD_AUTO={s['push_new_card_auto']} | "
+        f"commit={s['git_commit']}"
+    )
 
 
 ENABLE_IDEA_TO_PROJECT = env_bool("ENABLE_IDEA_TO_PROJECT", True)
@@ -86,4 +162,4 @@ ENABLE_ASSET_RADAR = env_bool("ENABLE_ASSET_RADAR", False)
 SKILL_MERGER_INTERVAL_DAYS = env_int("SKILL_MERGER_INTERVAL_DAYS", 14)
 AUTO_LINKER_INTERVAL_DAYS = env_int("AUTO_LINKER_INTERVAL_DAYS", 7)
 POLAR_STAR_INTERVAL_DAYS = env_int("POLAR_STAR_INTERVAL_DAYS", 7)
-MAX_DAILY_REVIEWS = env_int("MAX_DAILY_REVIEWS", 1)
+MAX_DAILY_REVIEWS = clamp_max_daily_reviews(env_int("MAX_DAILY_REVIEWS", 1))

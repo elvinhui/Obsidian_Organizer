@@ -12,6 +12,7 @@ Decouples mobile delivery from Google Drive sync:
 from __future__ import annotations
 
 import datetime
+import difflib
 import hashlib
 import json
 import logging
@@ -21,9 +22,16 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.parse
 from typing import Any
 
 import requests
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+    ZoneInfoNotFoundError = Exception  # type: ignore
 
 try:
     from config import SKILLS_DIR, env_bool
@@ -40,17 +48,117 @@ logger = logging.getLogger(__name__)
 TELEGRAM_MAX_LEN = 4096
 RATE_LIMIT_WINDOW_SEC = 600  # 10 minutes
 RATE_LIMIT_MAX_SINGLE = 3
+QUIET_HOURS_START = 23  # 23:00 Asia/Singapore
+QUIET_HOURS_END = 7     # 07:00 Asia/Singapore
+DEDUP_WINDOW_HOURS = 24
+BODY_SIMILARITY_THRESHOLD = 0.78
 
 _rate_lock = threading.Lock()
 _recent_push_timestamps: list[float] = []
+
+
+def get_sg_tz() -> datetime.tzinfo:
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo("Asia/Singapore")
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.timezone(datetime.timedelta(hours=8))
+
+
+SG_TZ = get_sg_tz()
+
+
+def now_sg() -> datetime.datetime:
+    return datetime.datetime.now(SG_TZ)
+
+
+def is_quiet_hours(now: datetime.datetime | None = None) -> bool:
+    """Return True during 23:00-07:00 Asia/Singapore quiet window."""
+    current = now.astimezone(SG_TZ) if now is not None else now_sg()
+    return current.hour >= QUIET_HOURS_START or current.hour < QUIET_HOURS_END
 
 
 def _norm_path(file_path: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(file_path)))
 
 
+def normalize_card_body(content: str) -> str:
+    """Normalize card markdown body by stripping frontmatter, H1 title, and formatting noise."""
+    if not content:
+        return ""
+    body = re.sub(r"^---\s*\n.*?\n---\s*\n?", "", content, count=1, flags=re.DOTALL)
+    # Strip H1 heading lines so same-topic cards with different titles normalize identically
+    lines = [ln for ln in body.splitlines() if not re.match(r"^\s*#\s+", ln)]
+    text = "\n".join(lines).lower()
+    # Keep CJK characters, ASCII alphanumerics only for robust comparison
+    text = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text)
+    return text
+
+
 def compute_content_hash(content: str) -> str:
-    return hashlib.sha256(content.encode("utf-8", errors="ignore")).hexdigest()
+    """Hash normalized card body (falls back to full content for tiny stub files)."""
+    norm_body = normalize_card_body(content)
+    basis = norm_body if len(norm_body) >= 20 else (content or "")
+    return hashlib.sha256(basis.encode("utf-8", errors="ignore")).hexdigest()
+
+
+_TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "spm", "vd_source", "share_source", "from", "isappinstalled", "s", "t",
+}
+
+
+def normalize_source_url(url: str | None) -> str:
+    """Normalize a source URL for deduplication (lowercase host, strip tracking params & trailing slash)."""
+    raw = (url or "").strip().strip("<>\"'()[]")
+    if not raw or not raw.startswith(("http://", "https://")):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/")
+        if parsed.query:
+            pairs = [
+                (k, v)
+                for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+                if k.lower() not in _TRACKING_PARAMS
+            ]
+            query = urllib.parse.urlencode(sorted(pairs))
+        else:
+            query = ""
+        return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
+    except Exception:
+        return raw.rstrip("/")
+
+
+def extract_source_url(content: str, card_data: dict[str, Any] | None = None) -> str:
+    """Extract and normalize source_url from card_data or card markdown content."""
+    if card_data:
+        for key in ("source_url", "url", "source"):
+            val = card_data.get(key)
+            if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+                return normalize_source_url(val)
+    if content:
+        m = re.search(r"(?:source_url|来源链接|原文链接|url)\s*[:：]\s*(https?://[^\s)\]>'\"]+)", content, re.IGNORECASE)
+        if m:
+            return normalize_source_url(m.group(1))
+        m2 = re.search(r"https?://[^\s)\]>'\"]+", content)
+        if m2:
+            return normalize_source_url(m2.group(0))
+    return ""
+
+
+def is_highly_similar_body(norm_a: str, norm_b: str, threshold: float = BODY_SIMILARITY_THRESHOLD) -> bool:
+    """Return True if two normalized card bodies are highly similar."""
+    if len(norm_a) < 40 or len(norm_b) < 40:
+        return False
+    a = norm_a[:2000]
+    b = norm_b[:2000]
+    if a == b:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= threshold
 
 
 def compute_card_id(file_path: str) -> str:
@@ -83,7 +191,23 @@ class PushedCardStore:
                     pushed_at    TEXT NOT NULL,
                     card_id      TEXT NOT NULL DEFAULT '',
                     title        TEXT NOT NULL DEFAULT '',
-                    raw_path     TEXT NOT NULL DEFAULT ''
+                    raw_path     TEXT NOT NULL DEFAULT '',
+                    source_url   TEXT NOT NULL DEFAULT '',
+                    norm_body    TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deferred_cards (
+                    file_path    TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    source_url   TEXT NOT NULL DEFAULT '',
+                    norm_body    TEXT NOT NULL DEFAULT '',
+                    card_id      TEXT NOT NULL DEFAULT '',
+                    title        TEXT NOT NULL DEFAULT '',
+                    raw_path     TEXT NOT NULL DEFAULT '',
+                    deferred_at  TEXT NOT NULL
                 )
                 """
             )
@@ -97,7 +221,34 @@ class PushedCardStore:
                 conn.execute("ALTER TABLE pushed_cards ADD COLUMN title TEXT NOT NULL DEFAULT ''")
             if "raw_path" not in cols:
                 conn.execute("ALTER TABLE pushed_cards ADD COLUMN raw_path TEXT NOT NULL DEFAULT ''")
+            if "source_url" not in cols:
+                conn.execute("ALTER TABLE pushed_cards ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
+            if "norm_body" not in cols:
+                conn.execute("ALTER TABLE pushed_cards ADD COLUMN norm_body TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pushed_cards_card_id ON pushed_cards(card_id)")
+
+            # Enforce uniqueness on normalized content_hash and source_url (safe fallback if legacy DB has pre-existing dups)
+            try:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_pushed_cards_content_hash_unique
+                    ON pushed_cards(content_hash)
+                    WHERE content_hash NOT IN ('', 'seed', 'auto-skipped')
+                      AND content_hash NOT LIKE 'dup:%'
+                    """
+                )
+            except sqlite3.IntegrityError:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_pushed_cards_content_hash ON pushed_cards(content_hash)")
+            try:
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_pushed_cards_source_url_unique
+                    ON pushed_cards(source_url)
+                    WHERE source_url != ''
+                    """
+                )
+            except sqlite3.IntegrityError:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_pushed_cards_source_url ON pushed_cards(source_url)")
 
     def count(self) -> int:
         with self._connect() as conn:
@@ -113,31 +264,154 @@ class PushedCardStore:
             ).fetchone()
         return row is not None
 
+    def find_duplicate_reason(
+        self,
+        file_path: str,
+        content_hash: str,
+        source_url: str = "",
+        norm_body: str = "",
+        now: datetime.datetime | None = None,
+        window_hours: int = DEDUP_WINDOW_HOURS,
+    ) -> str | None:
+        """Check if card duplicates an existing pushed card by path, content_hash, source_url, or 24h body similarity."""
+        norm = _norm_path(file_path)
+        current = now.astimezone(SG_TZ) if now is not None else now_sg()
+        cutoff = current - datetime.timedelta(hours=window_hours)
+
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM pushed_cards WHERE file_path = ?", (norm,)).fetchone():
+                return "file_path"
+
+            if content_hash and content_hash not in ("seed", "auto-skipped") and not content_hash.startswith("dup:"):
+                row = conn.execute(
+                    "SELECT pushed_at FROM pushed_cards WHERE content_hash = ? LIMIT 1",
+                    (content_hash,),
+                ).fetchone()
+                if row:
+                    return "content_hash"
+
+            if source_url:
+                row = conn.execute(
+                    "SELECT pushed_at FROM pushed_cards WHERE source_url = ? LIMIT 1",
+                    (source_url,),
+                ).fetchone()
+                if row:
+                    return "source_url"
+
+            if len(norm_body) >= 40:
+                rows = conn.execute(
+                    "SELECT pushed_at, norm_body FROM pushed_cards WHERE norm_body != '' ORDER BY pushed_at DESC LIMIT 200"
+                ).fetchall()
+                for r in rows:
+                    try:
+                        p_dt = datetime.datetime.fromisoformat(r["pushed_at"])
+                        if p_dt.tzinfo is None:
+                            p_dt = p_dt.replace(tzinfo=SG_TZ)
+                        if p_dt < cutoff:
+                            continue
+                    except Exception:
+                        pass
+                    if is_highly_similar_body(norm_body, r["norm_body"]):
+                        return "similar_body_24h"
+        return None
+
     def mark_pushed(
         self,
         file_path: str,
         content_hash: str,
         card_id: str | None = None,
         title: str | None = None,
+        source_url: str = "",
+        norm_body: str = "",
+        now: datetime.datetime | None = None,
     ) -> bool:
-        """Atomically record file_path (plus card_id, title, raw_path) as pushed.
+        """Atomically record file_path (plus content_hash, source_url, norm_body, card_id, title, raw_path) as pushed.
 
-        Returns True if newly inserted, False if already existed.
+        Returns True if newly inserted, False if already existed or violated uniqueness constraint.
         """
         norm = _norm_path(file_path)
         raw_abs = os.path.abspath(file_path)
         cid = card_id or compute_card_id(file_path)
         card_title = (title or os.path.splitext(os.path.basename(raw_abs))[0]).strip()
-        now_iso = datetime.datetime.now().isoformat()
+        now_iso = (now.astimezone(SG_TZ) if now is not None else now_sg()).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO pushed_cards (file_path, content_hash, pushed_at, card_id, title, raw_path)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO pushed_cards (
+                    file_path, content_hash, pushed_at, card_id, title, raw_path, source_url, norm_body
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (norm, content_hash, now_iso, cid, card_title, raw_abs),
+                (norm, content_hash, now_iso, cid, card_title, raw_abs, source_url or "", (norm_body or "")[:2000]),
             )
         return cur.rowcount == 1
+
+    def mark_duplicate_skipped(
+        self,
+        file_path: str,
+        reason: str,
+        card_id: str | None = None,
+        title: str | None = None,
+        now: datetime.datetime | None = None,
+    ) -> bool:
+        """Record a duplicate card path as handled without colliding on unique content_hash/source_url."""
+        cid = card_id or compute_card_id(file_path)
+        return self.mark_pushed(
+            file_path=file_path,
+            content_hash=f"dup:{reason}:{cid}",
+            card_id=cid,
+            title=title,
+            source_url="",
+            norm_body="",
+            now=now,
+        )
+
+    def defer_card(
+        self,
+        file_path: str,
+        content_hash: str,
+        source_url: str = "",
+        norm_body: str = "",
+        card_id: str | None = None,
+        title: str | None = None,
+        now: datetime.datetime | None = None,
+    ) -> bool:
+        """Queue a card created during quiet hours (23:00-07:00 SGT) for merged push after 07:00."""
+        norm = _norm_path(file_path)
+        raw_abs = os.path.abspath(file_path)
+        cid = card_id or compute_card_id(file_path)
+        card_title = (title or os.path.splitext(os.path.basename(raw_abs))[0]).strip()
+        now_iso = (now.astimezone(SG_TZ) if now is not None else now_sg()).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO deferred_cards (
+                    file_path, content_hash, source_url, norm_body, card_id, title, raw_path, deferred_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (norm, content_hash, source_url or "", (norm_body or "")[:2000], cid, card_title, raw_abs, now_iso),
+            )
+        return cur.rowcount == 1
+
+    def get_deferred_cards(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT file_path, content_hash, source_url, norm_body, card_id, title, raw_path, deferred_at
+                FROM deferred_cards
+                ORDER BY deferred_at ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_deferred_cards(self, file_paths: list[str] | None = None) -> None:
+        with self._connect() as conn:
+            if file_paths is None:
+                conn.execute("DELETE FROM deferred_cards")
+            else:
+                for fp in file_paths:
+                    conn.execute("DELETE FROM deferred_cards WHERE file_path = ?", (fp,))
 
     def lookup_path_by_card_id(self, card_id: str) -> str | None:
         """Look up the recorded real file path for a card_id."""
@@ -402,22 +676,109 @@ def lookup_card_path(card_id: str, db_path: str | None = None) -> str | None:
         return None
 
 
+def flush_deferred_cards(
+    store: PushedCardStore | None = None,
+    now: datetime.datetime | None = None,
+) -> int:
+    """Flush cards deferred during quiet hours (23:00-07:00 SGT) as 1 merged Telegram message after 07:00."""
+    current = now.astimezone(SG_TZ) if now is not None else now_sg()
+    if is_quiet_hours(current):
+        return 0
+
+    card_store = store or PushedCardStore()
+    deferred = card_store.get_deferred_cards()
+    if not deferred:
+        return 0
+
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return 0
+
+    to_push: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    seen_urls: set[str] = set()
+    seen_bodies: list[str] = []
+    to_clear: list[str] = []
+
+    for item in deferred:
+        fp_norm = item["file_path"]
+        raw_path = item["raw_path"] or fp_norm
+        chash = item["content_hash"]
+        surl = item["source_url"]
+        nbody = item["norm_body"]
+        cid = item["card_id"]
+        title = item["title"]
+
+        dup_reason = card_store.find_duplicate_reason(
+            raw_path, chash, source_url=surl, norm_body=nbody, now=current
+        )
+        if not dup_reason:
+            if chash in seen_hashes:
+                dup_reason = "content_hash"
+            elif surl and surl in seen_urls:
+                dup_reason = "source_url"
+            elif any(is_highly_similar_body(nbody, prev) for prev in seen_bodies):
+                dup_reason = "similar_body_24h"
+
+        if dup_reason:
+            card_store.mark_duplicate_skipped(raw_path, dup_reason, card_id=cid, title=title, now=current)
+            to_clear.append(fp_norm)
+            continue
+
+        to_push.append(item)
+        seen_hashes.add(chash)
+        if surl:
+            seen_urls.add(surl)
+        if len(nbody) >= 40:
+            seen_bodies.append(nbody)
+
+    if to_clear:
+        card_store.clear_deferred_cards(to_clear)
+
+    if not to_push:
+        return 0
+
+    lines = [f"🌅 夜间静默期新入库 {len(to_push)} 张卡片（已合并推送）："]
+    for item in to_push:
+        lines.append(f"• 《{item['title']}》")
+    if _send_telegram_message(token, chat_id, "\n".join(lines)):
+        for item in to_push:
+            card_store.mark_pushed(
+                item["raw_path"] or item["file_path"],
+                item["content_hash"],
+                card_id=item["card_id"],
+                title=item["title"],
+                source_url=item["source_url"],
+                norm_body=item["norm_body"],
+                now=current,
+            )
+        card_store.clear_deferred_cards([item["file_path"] for item in to_push])
+        return len(to_push)
+    return 0
+
+
 def notify_new_card(
     file_path: str,
     card_data: dict[str, Any] | None = None,
     source: str = "inbox",
     store: PushedCardStore | None = None,
     send_attachment: bool = False,
+    source_url: str | None = None,
+    now: datetime.datetime | None = None,
 ) -> bool:
     """Push a newly created card directly to Telegram (1 summary message; .md sent on '看全文' click).
 
-    Only pushes AFTER verifying the card file exists on disk (and synced when configured).
-    Guaranteed never to raise exceptions into caller.
-    Returns True if pushed, False if skipped/deduped/disabled/missing/failed.
+    - Respects quiet hours (23:00-07:00 Asia/Singapore): defers cards for merged push after 07:00.
+    - Deduplicates by file_path, normalized content_hash, source_url, and 24h body similarity.
+    - Guaranteed never to raise exceptions into caller.
+    Returns True if pushed, False if skipped/deduped/deferred/disabled/missing/failed.
     """
     try:
         if not verify_card_persisted(file_path):
             return False
+
+        current = now.astimezone(SG_TZ) if now is not None else now_sg()
 
         effective_source = source
         if source in ("watcher", "poll") and _is_auto_generated_card(file_path):
@@ -428,10 +789,38 @@ def notify_new_card(
         cid = compute_card_id(file_path)
 
         if not _should_push_for_source(effective_source):
-            # Still mark auto cards in pushed_cards so polling never re-scans them
             if effective_source == "auto" and not card_store.is_pushed(file_path):
-                card_store.mark_pushed(file_path, "auto-skipped", card_id=cid, title=title)
+                card_store.mark_pushed(file_path, "auto-skipped", card_id=cid, title=title, now=current)
             logger.debug(f"Card push disabled for source={effective_source}: {file_path}")
+            return False
+
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_content = f.read()
+        norm_body = normalize_card_body(raw_content)
+        chash = compute_content_hash(raw_content)
+        norm_url = normalize_source_url(source_url) or extract_source_url(raw_content, card_data=card_data)
+
+        dup_reason = card_store.find_duplicate_reason(
+            file_path, chash, source_url=norm_url, norm_body=norm_body, now=current
+        )
+        if dup_reason:
+            if dup_reason != "file_path":
+                logger.info(f"Skipping duplicate card push ({dup_reason}): {file_path}")
+                card_store.mark_duplicate_skipped(file_path, dup_reason, card_id=cid, title=title, now=current)
+            return False
+
+        # Quiet hours (23:00-07:00 Asia/Singapore): defer without pushing
+        if is_quiet_hours(current):
+            card_store.defer_card(
+                file_path,
+                chash,
+                source_url=norm_url,
+                norm_body=norm_body,
+                card_id=cid,
+                title=title,
+                now=current,
+            )
+            logger.info(f"Quiet hours (23:00-07:00 SGT): deferred card push for 《{title}》")
             return False
 
         token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -440,12 +829,6 @@ def notify_new_card(
             logger.info("Skipping card push: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured.")
             return False
 
-        if card_store.is_pushed(file_path):
-            return False
-
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            chash = compute_content_hash(f.read())
-
         if not _can_send_single_now():
             ok = _send_telegram_message(
                 token,
@@ -453,13 +836,17 @@ def notify_new_card(
                 f"📚 10 分钟内新卡较多，已折叠通知：《{title}》已入库。",
             )
             if ok:
-                card_store.mark_pushed(file_path, chash, card_id=cid, title=title)
+                card_store.mark_pushed(
+                    file_path, chash, card_id=cid, title=title, source_url=norm_url, norm_body=norm_body, now=current
+                )
             return ok
 
         text, markup = build_card_push_message(file_path, card_data=card_data)
         ok = _send_telegram_message(token, chat_id, text, reply_markup=markup)
         if ok:
-            card_store.mark_pushed(file_path, chash, card_id=cid, title=title)
+            card_store.mark_pushed(
+                file_path, chash, card_id=cid, title=title, source_url=norm_url, norm_body=norm_body, now=current
+            )
             if send_attachment and os.path.exists(file_path):
                 _send_telegram_document(token, chat_id, file_path)
         return ok
@@ -472,6 +859,7 @@ def notify_new_card_async(
     file_path: str,
     card_data: dict[str, Any] | None = None,
     source: str = "inbox",
+    source_url: str | None = None,
 ) -> None:
     """Fire-and-forget threaded card push so pipeline is never blocked or broken.
 
@@ -483,7 +871,7 @@ def notify_new_card_async(
         return
     threading.Thread(
         target=notify_new_card,
-        kwargs={"file_path": file_path, "card_data": card_data, "source": source},
+        kwargs={"file_path": file_path, "card_data": card_data, "source": source, "source_url": source_url},
         daemon=True,
     ).start()
 
@@ -493,22 +881,23 @@ def notify_cards_batch(
     source: str = "inbox",
     store: PushedCardStore | None = None,
     send_attachment: bool = False,
+    now: datetime.datetime | None = None,
 ) -> dict[str, int]:
-    """Push a batch of new cards with anti-flood capping: at most 3 single pushes + 1 merged list message."""
-    result = {"single": 0, "merged": 0, "skipped": 0}
+    """Push a batch of new cards with quiet-hours deferral, dedup, and anti-flood capping."""
+    result = {"single": 0, "merged": 0, "skipped": 0, "deferred": 0}
     try:
+        current = now.astimezone(SG_TZ) if now is not None else now_sg()
+
         if not _should_push_for_source(source):
             result["skipped"] = len(cards)
             return result
 
-        token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-        chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-        if not token or not chat_id:
-            result["skipped"] = len(cards)
-            return result
-
         card_store = store or PushedCardStore()
-        fresh: list[tuple[str, dict[str, Any] | None, str, str, str]] = []
+        fresh: list[tuple[str, dict[str, Any] | None, str, str, str, str, str]] = []
+        seen_hashes: set[str] = set()
+        seen_urls: set[str] = set()
+        seen_bodies: list[str] = []
+
         for fpath, cdata in cards:
             if not verify_card_persisted(fpath):
                 result["skipped"] += 1
@@ -517,35 +906,76 @@ def notify_cards_batch(
             cid = compute_card_id(fpath)
             if source in ("watcher", "poll") and _is_auto_generated_card(fpath) and not env_bool("PUSH_NEW_CARD_AUTO", False):
                 if not card_store.is_pushed(fpath):
-                    card_store.mark_pushed(fpath, "auto-skipped", card_id=cid, title=title)
-                result["skipped"] += 1
-                continue
-            if card_store.is_pushed(fpath):
+                    card_store.mark_pushed(fpath, "auto-skipped", card_id=cid, title=title, now=current)
                 result["skipped"] += 1
                 continue
             with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                chash = compute_content_hash(f.read())
-            fresh.append((fpath, cdata, chash, cid, title))
+                raw_content = f.read()
+            norm_body = normalize_card_body(raw_content)
+            chash = compute_content_hash(raw_content)
+            norm_url = extract_source_url(raw_content, card_data=cdata)
 
-        overflow_items: list[tuple[str, str, str, str]] = []
-        for fpath, cdata, chash, cid, title in fresh:
+            dup_reason = card_store.find_duplicate_reason(
+                fpath, chash, source_url=norm_url, norm_body=norm_body, now=current
+            )
+            if not dup_reason:
+                if chash in seen_hashes:
+                    dup_reason = "content_hash"
+                elif norm_url and norm_url in seen_urls:
+                    dup_reason = "source_url"
+                elif any(is_highly_similar_body(norm_body, prev) for prev in seen_bodies):
+                    dup_reason = "similar_body_24h"
+
+            if dup_reason:
+                if dup_reason != "file_path":
+                    card_store.mark_duplicate_skipped(fpath, dup_reason, card_id=cid, title=title, now=current)
+                result["skipped"] += 1
+                continue
+
+            seen_hashes.add(chash)
+            if norm_url:
+                seen_urls.add(norm_url)
+            if len(norm_body) >= 40:
+                seen_bodies.append(norm_body)
+            fresh.append((fpath, cdata, chash, cid, title, norm_url, norm_body))
+
+        if is_quiet_hours(current):
+            for fpath, _, chash, cid, title, norm_url, norm_body in fresh:
+                card_store.defer_card(
+                    fpath, chash, source_url=norm_url, norm_body=norm_body, card_id=cid, title=title, now=current
+                )
+            result["deferred"] = len(fresh)
+            return result
+
+        token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+        chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+        if not token or not chat_id:
+            result["skipped"] += len(fresh)
+            return result
+
+        overflow_items: list[tuple[str, str, str, str, str, str]] = []
+        for fpath, cdata, chash, cid, title, norm_url, norm_body in fresh:
             if _can_send_single_now():
                 text, markup = build_card_push_message(fpath, card_data=cdata)
                 if _send_telegram_message(token, chat_id, text, reply_markup=markup):
-                    card_store.mark_pushed(fpath, chash, card_id=cid, title=title)
+                    card_store.mark_pushed(
+                        fpath, chash, card_id=cid, title=title, source_url=norm_url, norm_body=norm_body, now=current
+                    )
                     result["single"] += 1
                     if send_attachment and os.path.exists(fpath):
                         _send_telegram_document(token, chat_id, fpath)
             else:
-                overflow_items.append((fpath, chash, cid, title))
+                overflow_items.append((fpath, chash, cid, title, norm_url, norm_body))
 
         if overflow_items:
             lines = [f"📚 还有 {len(overflow_items)} 张新卡片已入库（已合并防刷屏）："]
-            for _, _, _, t in overflow_items:
+            for _, _, _, t, _, _ in overflow_items:
                 lines.append(f"• 《{t}》")
             if _send_telegram_message(token, chat_id, "\n".join(lines)):
-                for fpath, chash, cid, title in overflow_items:
-                    card_store.mark_pushed(fpath, chash, card_id=cid, title=title)
+                for fpath, chash, cid, title, norm_url, norm_body in overflow_items:
+                    card_store.mark_pushed(
+                        fpath, chash, card_id=cid, title=title, source_url=norm_url, norm_body=norm_body, now=current
+                    )
                 result["merged"] = len(overflow_items)
     except Exception as e:
         logger.error(f"Batch card notification failed: {e}")
@@ -555,17 +985,22 @@ def notify_cards_batch(
 def poll_new_cards(
     skills_dir: str | None = None,
     store: PushedCardStore | None = None,
+    now: datetime.datetime | None = None,
 ) -> dict[str, int]:
-    """Polling fallback: seeds existing cards on first deploy, then pushes any unpushed new cards."""
+    """Polling fallback: seeds existing cards on first deploy, flushes deferred cards after 07:00, and pushes unpushed new cards."""
     target_dir = skills_dir or SKILLS_DIR
     card_store = store or PushedCardStore()
+    current = now.astimezone(SG_TZ) if now is not None else now_sg()
 
     if not target_dir or not os.path.isdir(target_dir):
-        return {"single": 0, "merged": 0, "skipped": 0, "seeded": 0}
+        return {"single": 0, "merged": 0, "skipped": 0, "seeded": 0, "deferred": 0}
 
-    if card_store.count() == 0:
+    if card_store.count() == 0 and not card_store.get_deferred_cards():
         seeded = card_store.seed_existing_cards(target_dir)
-        return {"single": 0, "merged": 0, "skipped": 0, "seeded": seeded}
+        return {"single": 0, "merged": 0, "skipped": 0, "seeded": seeded, "deferred": 0}
+
+    # After 07:00 SGT, flush any cards deferred during quiet hours as 1 merged message first
+    flushed = flush_deferred_cards(store=card_store, now=current)
 
     unpushed: list[tuple[str, dict[str, Any] | None]] = []
     for root, _, files in os.walk(target_dir):
@@ -577,8 +1012,9 @@ def poll_new_cards(
                 unpushed.append((fpath, None))
 
     if not unpushed:
-        return {"single": 0, "merged": 0, "skipped": 0, "seeded": 0}
+        return {"single": 0, "merged": flushed, "skipped": 0, "seeded": 0, "deferred": 0}
 
-    stats = notify_cards_batch(unpushed, source="poll", store=card_store)
+    stats = notify_cards_batch(unpushed, source="poll", store=card_store, now=current)
+    stats["merged"] += flushed
     stats["seeded"] = 0
     return stats

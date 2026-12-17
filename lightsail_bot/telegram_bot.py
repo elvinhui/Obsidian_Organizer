@@ -2076,6 +2076,28 @@ async def weekly_feedback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.message.reply_text(msg)
 
 
+def _count_weekly_pending_reviews(ref_date: datetime.date) -> int:
+    """Count unchecked `- [ ] [[...]]` review items across this ISO week's spaced-review checklists."""
+    review_dir = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "每日复习")
+    if not os.path.isdir(review_dir):
+        return 0
+    week_dates = HabitStore.get_week_dates(ref_date)
+    unchecked_re = re.compile(r"^\s*-\s*\[\s\]\s*\[\[")
+    pending = 0
+    for d in week_dates:
+        fpath = os.path.join(review_dir, f"间隔复习_{d.strftime('%Y-%m-%d')}.md")
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if unchecked_re.match(line):
+                        pending += 1
+        except Exception as e:
+            logger.debug(f"Failed reading weekly review checklist {fpath}: {e}")
+    return pending
+
+
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     """Sunday weekly summary: sync habit + screentime reports, auto-tune shift times (>=14d), show response stats + 1-click feedback."""
     logger.info("Running weekly habit summary job...")
@@ -2089,6 +2111,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
 
     filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
     st_filename, st_synced, st_summary = await asyncio.to_thread(sync_weekly_screentime_report, now.date())
+    pending_reviews = await asyncio.to_thread(_count_weekly_pending_reviews, now.date())
     stats = habit_store.get_week_stats(now.date())
     resp_stats = habit_store.get_weekly_response_stats(now.date())
     cadence = habit_store.evaluate_cadence(now=now)
@@ -2105,6 +2128,7 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         f"📊 本周复盘（{stats['iso_week']}）",
         f"• 本周完成：{stats['days_any_done']}/7 天（主线 {stats['done_by_habit']['mainline']}/7 · 停顿 {stats['done_by_habit']['pause']}/7）",
         f"• 本周响应率：{resp_stats['response_rate_pct']}%（{resp_stats['responded_days']}/{resp_stats['pushed_days']}）{shift_breakdown}",
+        f"• 本周复习：{pending_reviews} 张待完成",
         f"• 习惯周报：{'✅ ' + filename if synced else '⚠️ 本次同步失败，本地 DB 数据安全，下周重试'}",
     ]
     if unannounced_adj:
@@ -2784,6 +2808,12 @@ def register_handlers(application: Application) -> None:
 
 def main() -> None:
     """Start the bot."""
+    try:
+        from src.config import format_startup_config_summary
+        logger.info(format_startup_config_summary(resolve_bot_username=True))
+    except Exception as e:
+        logger.debug(f"Startup config summary skipped: {e}")
+
     # Start background HTTP server for mobile screen time agent (bind 127.0.0.1 by default behind HTTPS reverse proxy)
     def start_http_server():
         host = os.getenv("SCREENTIME_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"

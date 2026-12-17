@@ -11,13 +11,13 @@ from src.spaced_review import (
 from src.aura_memory.schema import MemoryRecord
 
 
-def test_max_daily_reviews_env_configurable(monkeypatch):
+def test_max_daily_reviews_hard_clamped_to_1(monkeypatch):
     monkeypatch.delenv("MAX_DAILY_REVIEWS", raising=False)
     assert get_max_daily_reviews() == 1
     monkeypatch.setenv("MAX_DAILY_REVIEWS", "3")
-    assert get_max_daily_reviews() == 3
+    assert get_max_daily_reviews() == 1
     monkeypatch.setenv("MAX_DAILY_REVIEWS", "7")
-    assert get_max_daily_reviews() == 7
+    assert get_max_daily_reviews() == 1
 
 def test_calculate_card_priority():
     # If-Then/Action card should have higher priority
@@ -63,12 +63,12 @@ def test_stagger_and_cap_due_cards(temp_db, temp_dir):
             
     engine = MockEngine(temp_db)
     
-    # Execute cap & stagger
+    # Execute cap & stagger (even if caller passes 7, hard cap clamps strictly to 1)
     today_cards = stagger_and_cap_due_cards(mock_cards, today, engine=engine, max_daily=7)
     
-    # 1. Today must be strictly capped at 7
-    assert len(today_cards) == 7
-    # 2. Priority card must be in today's 7
+    # 1. Today must be strictly clamped to 1
+    assert len(today_cards) == 1
+    # 2. Priority card must be selected as today's 1 card
     titles = [c['title'] for c in today_cards]
     assert "反拖延战备触发器" in titles
     
@@ -77,8 +77,8 @@ def test_stagger_and_cap_due_cards(temp_db, temp_dir):
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM memory_ledger WHERE sm2_next_review > '2026-09-10'")
         staggered_count = cursor.fetchone()[0]
-        # 20 - 7 = 13 overflow cards should have future dates
-        assert staggered_count == 13
+        # 20 - 1 = 19 overflow cards should have future dates
+        assert staggered_count == 19
 
 def test_process_checklist_completions(temp_db, temp_dir):
     today = datetime.date(2026, 9, 10)

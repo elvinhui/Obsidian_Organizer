@@ -102,10 +102,10 @@ def process_task(task: dict):
                 
             logger.info(f"✅ Feynman-Juicer generated: {out_file}")
 
-            # Phase 2.5: Direct Telegram push (non-blocking, never fails pipeline)
+            # Phase 2.5: Direct Telegram push (single unified hook in main.py; non-blocking)
             try:
                 from telegram_notify import notify_new_card_async
-                notify_new_card_async(out_file, card_data=data, source="inbox")
+                notify_new_card_async(out_file, card_data=data, source="inbox", source_url=target)
             except Exception as notify_err:
                 logger.error(f"Feynman-Juicer card push failed (non-fatal): {notify_err}")
             
@@ -155,6 +155,18 @@ def process_task(task: dict):
     try:
         saved_path = render_and_save(structured_data)
         logger.info(f"Successfully saved to {saved_path}")
+        from config import SKILLS_DIR
+        if saved_path and os.path.normcase(os.path.dirname(os.path.abspath(saved_path))) == os.path.normcase(os.path.abspath(SKILLS_DIR)):
+            try:
+                from telegram_notify import notify_new_card_async
+                notify_new_card_async(
+                    saved_path,
+                    card_data=structured_data,
+                    source="inbox",
+                    source_url=target if url_match else None,
+                )
+            except Exception as notify_err:
+                logger.error(f"Inbox card push failed (non-fatal): {notify_err}")
     except Exception as e:
         logger.error(f"Failed to render and save template: {e}")
         logger.debug(traceback.format_exc())
@@ -440,7 +452,9 @@ def start_pipeline_in_background():
     threading.Thread(target=run_pipeline, daemon=True).start()
 
 def main():
+    from config import format_startup_config_summary
     logger.info("Starting Obsidian AI Brain Engine with AuraMemory & LAAP Sidecar...")
+    logger.info(format_startup_config_summary(resolve_bot_username=True))
     
     # 0. Start AuraMemory Engine & Watcher
     aura_engine = get_engine()

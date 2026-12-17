@@ -14,7 +14,15 @@ import frontmatter
 import sys
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
-from config import SKILLS_DIR, INSIGHTS_DIR, OBSIDIAN_BASE_PATH, MAX_DAILY_REVIEWS, env_int
+from config import (
+    SKILLS_DIR,
+    INSIGHTS_DIR,
+    OBSIDIAN_BASE_PATH,
+    MAX_DAILY_REVIEWS,
+    HARD_MAX_DAILY_REVIEWS,
+    clamp_max_daily_reviews,
+    env_int,
+)
 
 from auto_linker import extract_card_info, cosine_similarity, generate_embeddings, client, SIMILARITY_THRESHOLD
 
@@ -27,8 +35,14 @@ REVIEW_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "每日复�
 
 
 def get_max_daily_reviews() -> int:
-    """Return configured daily review cap (env MAX_DAILY_REVIEWS, v2 default=1)."""
-    return env_int("MAX_DAILY_REVIEWS", MAX_DAILY_REVIEWS)
+    """Return configured daily review cap hard-clamped to HARD_MAX_DAILY_REVIEWS (1)."""
+    raw = env_int("MAX_DAILY_REVIEWS", MAX_DAILY_REVIEWS)
+    clamped = clamp_max_daily_reviews(raw)
+    if raw > HARD_MAX_DAILY_REVIEWS:
+        logger.warning(
+            f"MAX_DAILY_REVIEWS={raw} exceeds hard cap ({HARD_MAX_DAILY_REVIEWS}); clamped to {clamped}."
+        )
+    return clamped
 
 def calculate_card_priority(title: str, filepath: str, interval: int) -> float:
     """
@@ -86,6 +100,13 @@ def stagger_and_cap_due_cards(due_cards: list, today: datetime.date, engine=None
     """
     if max_daily is None:
         max_daily = get_max_daily_reviews()
+    else:
+        raw_cap = int(max_daily)
+        max_daily = clamp_max_daily_reviews(raw_cap)
+        if raw_cap > HARD_MAX_DAILY_REVIEWS:
+            logger.warning(
+                f"stagger_and_cap_due_cards max_daily={raw_cap} exceeds hard cap ({HARD_MAX_DAILY_REVIEWS}); clamped to {max_daily}."
+            )
     if len(due_cards) <= max_daily:
         return due_cards
 
@@ -403,7 +424,7 @@ def save_review_checklist(today: datetime.date, due_cards: list) -> str:
     try:
         notification.notify(
             title='🧠 AI Brain 复习提醒',
-            message=f'今天精选 {len(due_cards)} 张知识卡片需要重温（自动限额7张）！请前往 Obsidian 查看。',
+            message=f'今天精选 {len(due_cards)} 张知识卡片需要重温（每日限额 {HARD_MAX_DAILY_REVIEWS} 张）！请前往 Obsidian 查看。',
             app_name='AI Brain',
             timeout=10
         )
@@ -411,22 +432,8 @@ def save_review_checklist(today: datetime.date, due_cards: list) -> str:
     except Exception as e:
         logger.debug(f"Desktop notification not available on headless system: {e}")
 
-    # Trigger Telegram Notification
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if token and chat_id:
-        try:
-            import requests
-            text = f"🧠 *【AI Brain 每日复习就绪】*\n\n今天精选 *{len(due_cards)}* 张核心卡片（已限额平摊）！\n💡 在 Obsidian `间隔复习_{today_str}.md` 中打勾 `- [x]` 即可自动完成推进。"
-            requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
-                timeout=10
-            )
-            logger.info("Sent Telegram review notification.")
-        except Exception as e:
-            logger.warning(f"Failed to send Telegram review notification: {e}")
-        
+    # Standalone Telegram review push is intentionally disabled (v2):
+    # pending weekly reviews are summarized inside Sunday's weekly summary instead.
     return filepath
 
 def process_spaced_review_fast(engine) -> str | None:
