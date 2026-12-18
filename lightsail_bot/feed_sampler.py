@@ -1358,25 +1358,31 @@ async def scrape_douyin_recommend_feed(
                 if len(collected) >= limit or time.monotonic() >= deadline:
                     break
 
-                # Advance to next feed item (strictly bounded by step_timeout_sec = 3s)
-                advanced = False
+                # Advance to next feed item without clicking into video or dwelling:
+                # If previous step didn't advance, send Escape (dismisses any guide overlay) + mouse wheel + ArrowDown
+                if stagnant_steps > 0:
+                    try:
+                        await asyncio.wait_for(page.keyboard.press("Escape"), timeout=0.8)
+                    except Exception:
+                        pass
                 try:
                     next_btn = await asyncio.wait_for(
                         page.query_selector(
                             '[data-e2e="video-switch-next-arrow"], .xgplayer-playswitch-next'
                         ),
-                        timeout=min(1.5, step_timeout_sec),
+                        timeout=min(1.0, step_timeout_sec),
                     )
-                    if next_btn is not None:
-                        await asyncio.wait_for(next_btn.click(timeout=1500), timeout=step_timeout_sec)
-                        advanced = True
+                    if next_btn is not None and stagnant_steps == 0:
+                        await asyncio.wait_for(next_btn.click(timeout=1200), timeout=step_timeout_sec)
+                    else:
+                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=0.8)
+                        await asyncio.wait_for(page.mouse.wheel(0, 800), timeout=0.8)
+                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=0.8)
                 except Exception:
-                    pass
-                if not advanced:
                     try:
-                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=1.0)
-                        await asyncio.wait_for(page.mouse.wheel(0, 600), timeout=1.0)
-                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=1.0)
+                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=0.8)
+                        await asyncio.wait_for(page.mouse.wheel(0, 800), timeout=0.8)
+                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=0.8)
                     except Exception:
                         pass
                 await page.wait_for_timeout(1100)
