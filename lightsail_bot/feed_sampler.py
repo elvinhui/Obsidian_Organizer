@@ -1298,8 +1298,17 @@ async def scrape_douyin_recommend_feed(
                     raise FeedAuthOrCaptchaError(block["kind"], detail)
 
             logger.info(f"📍 Recommend feed ready: url={page.url} | initial_items={len(collected)}")
-            # Allow Douyin's React player 3s to hydrate scroll/arrow event listeners before scrolling
+            # Allow Douyin's React player 3s to hydrate, then focus the switch-next control once so ArrowDown works reliably
             await page.wait_for_timeout(3000)
+            try:
+                focus_btn = await asyncio.wait_for(
+                    page.query_selector('[data-e2e="video-switch-next-arrow"], .xgplayer-playswitch-next'),
+                    timeout=1.5,
+                )
+                if focus_btn is not None:
+                    await asyncio.wait_for(focus_btn.click(timeout=1500), timeout=2.0)
+            except Exception:
+                pass
             await _raise_if_blocked(page, len(collected) + (1 if await page.query_selector('[data-e2e="feed-active-video"]') else 0))
 
             # Fast scroll without clicking or dwelling; bounded by 180s total, 3s/step, 5 consecutive misses
@@ -1358,34 +1367,15 @@ async def scrape_douyin_recommend_feed(
                 if len(collected) >= limit or time.monotonic() >= deadline:
                     break
 
-                # Advance to next feed item without clicking into video or dwelling:
-                # If previous step didn't advance, send Escape (dismisses any guide overlay) + mouse wheel + ArrowDown
-                if stagnant_steps > 0:
-                    try:
-                        await asyncio.wait_for(page.keyboard.press("Escape"), timeout=0.8)
-                    except Exception:
-                        pass
+                # Advance to next feed item via ArrowDown (fast, no clicking into video, no dwelling)
                 try:
-                    next_btn = await asyncio.wait_for(
-                        page.query_selector(
-                            '[data-e2e="video-switch-next-arrow"], .xgplayer-playswitch-next'
-                        ),
-                        timeout=min(1.0, step_timeout_sec),
-                    )
-                    if next_btn is not None and stagnant_steps == 0:
-                        await asyncio.wait_for(next_btn.click(timeout=1200), timeout=step_timeout_sec)
-                    else:
-                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=0.8)
-                        await asyncio.wait_for(page.mouse.wheel(0, 800), timeout=0.8)
-                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=0.8)
+                    await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=1.5)
                 except Exception:
                     try:
-                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=0.8)
-                        await asyncio.wait_for(page.mouse.wheel(0, 800), timeout=0.8)
-                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=0.8)
+                        await asyncio.wait_for(page.mouse.wheel(0, 800), timeout=1.5)
                     except Exception:
                         pass
-                await page.wait_for_timeout(1100)
+                await page.wait_for_timeout(950)
 
                 try:
                     await asyncio.wait_for(_raise_if_blocked(page, len(collected)), timeout=step_timeout_sec)
