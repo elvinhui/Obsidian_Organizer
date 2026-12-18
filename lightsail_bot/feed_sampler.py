@@ -97,6 +97,81 @@ CONSPIRACY_MARKERS: tuple[str, ...] = (
     "全都是骗局",
 )
 
+# Short-drama / time-travel / xianxia / episodic fiction markers -> always 'distraction' (never 'history')
+SHORT_DRAMA_MARKERS: tuple[str, ...] = (
+    "穿越",
+    "仙侠",
+    "修仙",
+    "仙道",
+    "短剧",
+    "爽剧",
+    "霸总",
+    "合集纯享版",
+    "纯享版",
+    "ai大电影",
+    "ai短剧",
+    "虚构演绎",
+    "全片由即梦",
+)
+
+EPISODE_DRAMA_RE = re.compile(r"第\s*[0-9一二三四五六七八九十百千]+\s*集")
+
+# AI tool review / tutorial markers -> downgrade AI tool videos to 'neutral' (not 'ai_history')
+AI_TOOL_REVIEW_MARKERS: tuple[str, ...] = (
+    "实测",
+    "测评",
+    "教程",
+    "保姆级",
+    "提示词",
+    "prompt",
+    "一键生成",
+    "一句话生成",
+    "一句话出",
+    "配音",
+    "音效",
+    "bgm",
+    "即梦",
+    "可灵",
+    "suno",
+    "midjourney",
+    "剪映",
+    "工作流",
+    "插件",
+    "超好用",
+    "工具推荐",
+    "ai工具",
+    "免费用",
+)
+
+AI_MENTION_MARKERS: tuple[str, ...] = (
+    "ai",
+    "大模型",
+    "llm",
+    "gpt",
+    "claude",
+    "gemini",
+    "seedaudio",
+    "人工智能",
+)
+
+AI_HISTORY_STRONG_MARKERS: tuple[str, ...] = (
+    "ai史",
+    "人工智能史",
+    "ai发展史",
+    "ai演进",
+    "图灵",
+    "辛顿",
+    "deepmind",
+    "alphago",
+    "芯片史",
+    "半导体史",
+    "计算机史",
+    "科技史",
+    "产业变迁",
+    "重新定价",
+    "技术革命",
+)
+
 RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "finance": (
         "财商",
@@ -188,21 +263,25 @@ RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "复盘",
         "自我提升",
         "脑科学",
+        "心气",
+        "心力",
+        "内耗",
+        "人生低谷",
+        "自我校准",
+        "成长思维",
     ),
     "politics": (
-        "政治",
         "地缘政治",
         "国际关系",
-        "外交",
         "政策解读",
+        "宏观政策",
+        "央行政策",
+        "外交政策",
         "大国博弈",
-        "地缘",
-        "制度",
-        "选举",
-        "议会",
+        "地缘冲突",
         "贸易战",
         "关税",
-        "制裁",
+        "经济制裁",
         "联合国",
         "北约",
         "欧盟",
@@ -212,7 +291,7 @@ RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "时政",
         "国际局势",
         "白宫",
-        "国会",
+        "国会法案",
     ),
     "history": (
         "历史",
@@ -247,28 +326,19 @@ RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "人工智能史",
         "ai发展史",
         "ai演进",
-        "大模型",
-        "llm",
-        "gpt",
         "transformer",
-        "深度学习",
-        "神经网络",
         "图灵",
         "辛顿",
-        "openai",
         "deepmind",
         "alphago",
-        "算力",
-        "英伟达",
-        "nvidia",
         "芯片史",
         "半导体史",
         "计算机史",
         "科技史",
-        "claude",
-        "gemini",
-        "机器学习",
-        "人工智能",
+        "产业变迁",
+        "大模型演进",
+        "算力革命",
+        "ai重新定价",
     ),
     "distraction": (
         "擦边",
@@ -368,12 +438,33 @@ def has_conspiracy_narrative(title: str) -> bool:
     return any(marker in lowered for marker in CONSPIRACY_MARKERS)
 
 
+def is_short_drama(title: str, tags: list[str] | None = None) -> bool:
+    """Return True if title/tags mark a short drama, time-travel, xianxia, or episodic fiction ('第x集')."""
+    combined = f"{title or ''} {' '.join(tags or [])}".lower()
+    if any(marker in combined for marker in SHORT_DRAMA_MARKERS):
+        return True
+    if EPISODE_DRAMA_RE.search(title or ""):
+        return True
+    return False
+
+
+def is_ai_tool_review(title: str, tags: list[str] | None = None) -> bool:
+    """Return True if item is an AI tool review/tutorial rather than AI history/industry shift."""
+    combined = f"{title or ''} {' '.join(tags or [])}".lower()
+    if any(h in combined for h in AI_HISTORY_STRONG_MARKERS):
+        return False
+    has_ai = any(m in combined for m in AI_MENTION_MARKERS)
+    has_tool = any(t in combined for t in AI_TOOL_REVIEW_MARKERS)
+    return has_ai and has_tool
+
+
 def classify_item_by_rules(item: dict[str, Any]) -> tuple[str | None, str]:
     """Classify a single feed item by deterministic rules.
 
     Returns:
     - ('unknown', 'unknown') when title and tags are both empty/unreadable.
-    - ('neutral', 'rule') when title has conspiracy markers (真相/操控/觉醒 etc.).
+    - ('neutral', 'rule') when title has conspiracy markers (真相/操控/觉醒 etc.) or is an AI tool review/tutorial.
+    - ('distraction', 'rule') when item is a short drama / xianxia / time-travel / episodic '第x集'.
     - (category, 'rule') when a single clear rule category matches.
     - (None, 'uncertain') when rules cannot decide confidently (candidate for Gemini batch).
     """
@@ -385,6 +476,12 @@ def classify_item_by_rules(item: dict[str, Any]) -> tuple[str | None, str]:
         return "unknown", "unknown"
 
     if has_conspiracy_narrative(title):
+        return "neutral", "rule"
+
+    if is_short_drama(title, tags):
+        return "distraction", "rule"
+
+    if is_ai_tool_review(title, tags):
         return "neutral", "rule"
 
     combined = f"{title} {' '.join(tags)}".lower()
@@ -459,12 +556,12 @@ def _classify_batch_with_gemini(
         "你是一个抖音推荐流内容分类器。请将以下每条视频分类为且仅为一个类别：\n"
         "- finance（财商：理财、投资、复利、资产配置、现金流等）\n"
         "- business_history（商业知识与商业史：货币起源、金融史、公司兴衰、商业人物、商业模式等）\n"
-        "- cognition（认知：思维模型、心理学、深度思考、方法论、哲学等）\n"
-        "- politics（政治：地缘政治、国际关系、宏观政策、制度博弈等）\n"
-        "- history（历史：中国史、世界史、朝代、战争史、考古等）\n"
-        "- ai_history（AI史：人工智能史、大模型演进、科技/芯片史、AI人物等）\n"
-        "- distraction（分心：擦边、带货、段子、搞笑、短剧、游戏、直播切片、娱乐八卦等）\n"
-        "- neutral（中性：日常生活、美食、风景、新闻资讯、以及带「真相/操控/觉醒」等阴谋论叙事的内容）\n\n"
+        "- cognition（认知：思维模型、心理学、深度思考、方法论、哲学、心态励志/鸡汤成长等）\n"
+        "- politics（政治：仅限严格的时政、地缘政治、国际关系、宏观政策与大国博弈；鸡汤励志不要归政治）\n"
+        "- history（历史：真实中国史、世界史、朝代、战争史、考古等；穿越/仙侠/短剧/第x集不要归历史）\n"
+        "- ai_history（AI史：仅限人工智能发展史、关键人物、算力/产业变迁与社会影响；AI工具实测/教程不要归AI史）\n"
+        "- distraction（分心：擦边、带货、段子、搞笑、短剧、穿越、仙侠、第x集、合集纯享版、游戏、直播切片、娱乐八卦等）\n"
+        "- neutral（中性：日常生活、美食、风景、新闻资讯、AI工具实测/教程、以及带「真相/操控/觉醒」等阴谋论叙事的内容）\n\n"
         "严格输出 JSON 对象，格式为 {\"0\": \"category\", \"1\": \"category\", ...}，不要输出任何额外解释。\n"
         f"视频列表：\n{json.dumps(payload, ensure_ascii=False)}"
     )

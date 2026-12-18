@@ -385,3 +385,51 @@ def test_raw_json_save_and_reclassify_without_rescraping(tmp_path):
     assert res["summary"]["counts"]["ai_history"] == 1
     msg = feed_sampler.format_sync_confirmation_message(res)
     assert "样本不足" in msg
+
+
+def test_short_drama_excluded_from_history():
+    dramas = [
+        {"title": "二旬新人自制AI大电影《燕然》合集纯享版 大唐安西元年仙道至尊", "author": "a1", "tags": ["大唐"]},
+        {"title": "第一集 方正化入局·京营验武 #穿越大明 #明末 #大明", "author": "a2", "tags": ["穿越大明", "大明"]},
+        {"title": "#寒门举人 第250集 顾正臣蓄势待发 #明朝 #历史", "author": "a3", "tags": ["历史"]},
+    ]
+    for it in dramas:
+        cat, src = classify_item_by_rules(it)
+        assert cat == "distraction", f"Expected distraction for {it['title']}, got {cat}"
+        assert src == "rule"
+
+    # Real history still classified as history
+    real_hist = {"title": "如果我复原了圆明园，看看1860年那把火是谁烧了它", "author": "h1", "tags": ["历史"]}
+    assert classify_item_by_rules(real_hist) == ("history", "rule")
+
+
+def test_politics_tightened_and_motivational_goes_to_cognition():
+    motivational = {
+        "title": "当你觉得自己没有心气了，请读懂这一点 心气耗尽不是懒，心力低谷是自我校准期",
+        "author": "m1",
+        "tags": ["政治"],  # stray broad tag should NOT hijack motivational content into politics
+    }
+    assert classify_item_by_rules(motivational) == ("cognition", "rule")
+
+    real_politics = {
+        "title": "中东地缘政治与最新宏观政策解读：大国博弈走向",
+        "author": "p1",
+        "tags": ["国际局势"],
+    }
+    assert classify_item_by_rules(real_politics) == ("politics", "rule")
+
+
+def test_ai_tool_review_is_neutral_while_ai_history_stays_target():
+    ai_tool = {
+        "title": "一句话出配音+音效+BGM？即梦SeedAudio1.5实测，超好用！",
+        "author": "t1",
+        "tags": ["即梦AI", "AI工具"],
+    }
+    assert classify_item_by_rules(ai_tool) == ("neutral", "rule")
+
+    ai_hist = {
+        "title": "从图灵到 Transformer：人工智能史与大模型产业变迁",
+        "author": "h1",
+        "tags": ["AI史"],
+    }
+    assert classify_item_by_rules(ai_hist) == ("ai_history", "rule")
