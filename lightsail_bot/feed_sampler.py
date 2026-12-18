@@ -1315,6 +1315,7 @@ async def scrape_douyin_recommend_feed(
             # Fast scroll without clicking or dwelling; bounded by 180s total, 3s/step, 5 consecutive misses
             stagnant_steps = 0
             last_seen_count = 0
+            last_dom_fp = ""
             max_steps = limit + 25
             for step_idx in range(1, max_steps + 1):
                 if len(collected) >= limit:
@@ -1326,6 +1327,7 @@ async def scrape_douyin_recommend_feed(
                     break
 
                 # Extract currently visible active video card (3s timeout cap)
+                cur_dom_fp = ""
                 try:
                     dom_item = await asyncio.wait_for(
                         page.evaluate(
@@ -1343,6 +1345,7 @@ async def scrape_douyin_recommend_feed(
                     if isinstance(dom_item, dict):
                         t = str(dom_item.get("title") or "").strip()
                         a = str(dom_item.get("author") or "").strip()
+                        cur_dom_fp = _dedup_fingerprint(t, a)
                         if t or a:
                             _add_items([{"id": "", "title": t, "author": a, "tags": _extract_hashtags(t)}])
                 except asyncio.TimeoutError:
@@ -1350,10 +1353,17 @@ async def scrape_douyin_recommend_feed(
                 except Exception:
                     pass
 
+                dom_advanced = bool(cur_dom_fp) and cur_dom_fp != last_dom_fp
+                if cur_dom_fp:
+                    last_dom_fp = cur_dom_fp
+
                 if len(collected) > last_seen_count:
                     last_seen_count = len(collected)
                     stagnant_steps = 0
                     logger.info(f"📥 采样进度：第 {len(collected)}/{limit} 条")
+                elif dom_advanced:
+                    # Feed advanced to next pre-fetched video from API batch; keep scrolling for next batch
+                    stagnant_steps = 0
                 else:
                     stagnant_steps += 1
                     logger.info(
