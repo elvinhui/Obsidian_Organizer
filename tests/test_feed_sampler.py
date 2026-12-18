@@ -248,3 +248,30 @@ def test_slider_captcha_container_triggers_with_signal_log_and_debug_files(tmp_p
     assert len(pngs) == 1
     assert len(htmls) == 1
     assert len(htmls[0].read_text(encoding="utf-8")) == 2000
+
+
+def test_invisible_nocaptcha_iframe_does_not_trigger():
+    seen_scripts = []
+
+    class FakeNoCaptchaPage:
+        url = "https://www.douyin.com/?recommend=1"
+
+        async def title(self):
+            return "抖音-记录美好生活"
+
+        async def evaluate(self, script, *args):
+            seen_scripts.append(script)
+            if "querySelectorAll" in script:
+                # Verify visibility & nocaptcha guard logic is present in the evaluated DOM check
+                assert "nocaptcha" in script
+                assert "rect.width > 0 && rect.height > 0" in script
+                assert "display !== 'none'" in script
+                assert "visibility !== 'hidden'" in script
+                assert "opacity > 0" in script
+                # Invisible iframe#nocaptcha-container is skipped -> returns ''
+                return ""
+            return "推荐 精选 关注 朋友 我的"
+
+    result = asyncio.run(feed_sampler._detect_captcha_or_login_block(FakeNoCaptchaPage(), collected_count=5))
+    assert result is None
+    assert any("querySelectorAll" in s for s in seen_scripts)

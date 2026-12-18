@@ -919,13 +919,25 @@ async def _detect_captcha_or_login_block(
 
         matched_dom = await page.evaluate(
             """(sel) => {
-                const el = document.querySelector(sel);
-                if (!el) return '';
-                const id = el.id ? '#' + el.id : '';
-                const cls = typeof el.className === 'string' && el.className.trim()
-                    ? '.' + el.className.trim().split(/\\s+/).join('.')
-                    : '';
-                return (el.tagName || 'EL').toLowerCase() + id + cls;
+                const nodes = Array.from(document.querySelectorAll(sel));
+                for (const el of nodes) {
+                    const idStr = (el.id || '').toLowerCase();
+                    if (idStr.includes('nocaptcha')) continue;
+                    const style = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    const opacity = parseFloat(style.opacity || '1');
+                    const visible = rect.width > 0 && rect.height > 0
+                        && style.display !== 'none'
+                        && style.visibility !== 'hidden'
+                        && opacity > 0;
+                    if (!visible) continue;
+                    const id = el.id ? '#' + el.id : '';
+                    const cls = typeof el.className === 'string' && el.className.trim()
+                        ? '.' + el.className.trim().split(/\\s+/).join('.')
+                        : '';
+                    return (el.tagName || 'EL').toLowerCase() + id + cls;
+                }
+                return '';
             }""",
             CAPTCHA_DOM_SELECTOR,
         )
@@ -1058,7 +1070,11 @@ async def scrape_douyin_recommend_feed(
             if stealth_cls is not None:
                 await stealth_cls().apply_stealth_async(page)
 
+            collecting_active = False
+
             async def _on_response(response: Any) -> None:
+                if not collecting_active:
+                    return
                 try:
                     url = response.url or ""
                     if "/aweme/v1/web/tab/feed" not in url and "/aweme/v1/web/feed" not in url:
@@ -1073,14 +1089,14 @@ async def scrape_douyin_recommend_feed(
 
             page.on("response", _on_response)
 
-            logger.info("🌐 Opening Douyin recommendation feed (read-only fast scroll)...")
+            logger.info("🌐 Opening Douyin homepage and switching to 推荐 feed (read-only fast scroll)...")
             # Use wait_until="commit" so Lightsail (SG) doesn't stall on slow mainland analytics scripts
-            await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
+            await page.goto("https://www.douyin.com/", wait_until="commit", timeout=45000)
+
+            # Wait for left navigation sidebar to render, then click 「推荐」
+            clicked_recommend = False
             for _ in range(12):
-                if collected:
-                    break
                 await page.wait_for_timeout(1000)
-                # Only check captcha (not login_expired yet) while initial feed API is still loading
                 block = await _detect_captcha_or_login_block(page, collected_count=1)
                 if block:
                     png_path, html_path = await _save_captcha_debug_artifacts(page)
@@ -1091,11 +1107,66 @@ async def scrape_douyin_recommend_feed(
                     logger.warning(f"🚨 feed_sampler block detected ({block['kind']}): {detail}")
                     raise FeedAuthOrCaptchaError(block["kind"], detail)
 
+                # Enable collection right before clicking 推荐 so its feed API response is captured
+                rec_el = await page.query_selector(
+                    '[data-e2e="navigation-recommend"], a[href*="recommend=1"]'
+                )
+                if rec_el is None:
+                    # Fallback: locate left sidebar item whose exact text is "推荐"
+                    rec_el = await page.evaluate_handle(
+                        """() => {
+                            const candidates = Array.from(document.querySelectorAll('a, div, span, li'));
+                            for (const el of candidates) {
+                                if ((el.innerText || '').trim() === '推荐') {
+                                    const rect = el.getBoundingClientRect();
+                                    if (rect.width > 0 && rect.height > 0 && rect.left < 220 && rect.top < 400) {
+                                        return el;
+                                    }
+                                }
+                            }
+                            return null;
+                        }"""
+                    )
+                    rec_el = rec_el.as_element() if rec_el else None
+
+                if rec_el is not None:
+                    collecting_active = True
+                    try:
+                        await rec_el.click()
+                        clicked_recommend = True
+                        logger.info("✅ Clicked left sidebar 「推荐」 tab.")
+                    except Exception as e:
+                        logger.warning(f"Click 「推荐」 failed ({e}), navigating directly to ?recommend=1")
+                        await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
+                        clicked_recommend = True
+                    break
+
+            if not clicked_recommend:
+                collecting_active = True
+                logger.info("Sidebar 「推荐」 not found; navigating directly to https://www.douyin.com/?recommend=1")
+                await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
+
+            # Wait up to 10s for initial 推荐 feed items to arrive
+            for _ in range(10):
+                if collected:
+                    break
+                await page.wait_for_timeout(1000)
+                block = await _detect_captcha_or_login_block(page, collected_count=1)
+                if block:
+                    png_path, html_path = await _save_captcha_debug_artifacts(page)
+                    detail = (
+                        f"signal={block['matched_signal']} | title={block['title']!r} | "
+                        f"url={block['url']} | png={png_path} | html={html_path}"
+                    )
+                    logger.warning(f"🚨 feed_sampler block detected ({block['kind']}): {detail}")
+                    raise FeedAuthOrCaptchaError(block["kind"], detail)
+
+            logger.info(f"📍 Recommend feed ready: url={page.url} | initial_items={len(collected)}")
             await _raise_if_blocked(page, len(collected))
 
             # Fast scroll without clicking or dwelling; stop as soon as we have `limit` items
             stagnant_steps = 0
-            max_steps = limit + 15
+            max_steps = limit + 25
             for _ in range(max_steps):
                 if len(collected) >= limit:
                     break
@@ -1135,8 +1206,7 @@ async def scrape_douyin_recommend_feed(
 
                 if len(collected) == prev_len:
                     stagnant_steps += 1
-                    if stagnant_steps >= 8:
-                        # Record one unknown placeholder if feed stopped yielding, do not retry hard
+                    if stagnant_steps >= 12:
                         break
                 else:
                     stagnant_steps = 0

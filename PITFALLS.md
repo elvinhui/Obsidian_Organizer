@@ -623,3 +623,16 @@ On overseas/Singapore VPS nodes, Douyin's mainland analytics and secondary scrip
 
 ### 🟩 Verified Solution
 Use `wait_until="commit"` with a 45s timeout (matching `algo_tamer.py`), then poll for intercepted `/aweme/v1/web/tab/feed` responses and captcha/login gates in short 1-second increments so the page never stalls on slow third-party scripts.
+
+---
+
+## 32. Douyin Hidden `iframe#nocaptcha-container` Causing Captcha False Positive
+
+### 🔴 Symptom
+`lightsail_bot/feed_sampler.py` aborted with `captcha (signal=dom:iframe#nocaptcha-container)` even though the screenshot showed a fully logged-in Douyin feed with zero captcha popup.
+
+### 🔍 Root Cause
+Douyin web pages permanently embed an invisible background anti-fraud iframe (`iframe#nocaptcha-container`, `src` containing `verify`). Calling `document.querySelector('iframe[src*="verify"]')` without checking element visibility matched this hidden frame on every page load.
+
+### 🟩 Verified Solution
+Iterate `document.querySelectorAll(...)`, explicitly skip elements whose `id` contains `nocaptcha`, and require computed visibility (`rect.width > 0 && rect.height > 0 && display !== 'none' && visibility !== 'hidden' && opacity > 0`) before flagging a CAPTCHA.
