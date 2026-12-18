@@ -341,3 +341,47 @@ def test_json_sync_upsert_overwrites_same_day_and_preserves_other_dates(tmp_path
     assert row_other["total_count"] == 2
     assert row_other["finance_count"] == 1
     assert row_other["history_count"] == 1
+
+
+def test_gemini_timeout_degrades_uncertain_to_unknown_and_keeps_rules():
+    import time as _time
+
+    class SlowModels:
+        def generate_content(self, model, contents):
+            _time.sleep(2.0)
+            return SimpleNamespace(text='{"0": "cognition"}')
+
+    slow_client = SimpleNamespace(models=SlowModels())
+    raw = [
+        {"title": "指数基金定投复利", "author": "a1", "tags": ["理财"]},  # rule -> finance
+        {"title": "今天傍晚去湖边散步拍了云", "author": "a2", "tags": []},  # uncertain -> Gemini times out -> unknown
+    ]
+    classified = classify_feed_items(
+        raw,
+        use_gemini=True,
+        gemini_client=slow_client,
+        gemini_timeout_sec=0.1,
+    )
+    assert classified[0]["category"] == "finance"
+    assert classified[0]["source"] == "rule"
+    assert classified[1]["category"] == "unknown"
+    assert classified[1]["source"] == "unknown"
+
+
+def test_raw_json_save_and_reclassify_without_rescraping(tmp_path):
+    raw_path = str(tmp_path / "raw_feed_2026-12-18.json")
+    db_path = str(tmp_path / "habit.db")
+    raw_items = [
+        {"title": "普通人指数基金定投复利", "author": "a1", "tags": ["理财"]},
+        {"title": "从图灵到 Transformer 人工智能史", "author": "a2", "tags": ["AI史"]},
+    ]
+    saved_path = feed_sampler.save_raw_sample_json("2026-12-18", raw_items, raw_path=raw_path)
+    assert os.path.exists(saved_path)
+
+    res = feed_sampler.reclassify_from_raw_json(saved_path, db_path=db_path, use_gemini=False)
+    assert res["ok"] is True
+    assert res["sufficient"] is False
+    assert res["summary"]["counts"]["finance"] == 1
+    assert res["summary"]["counts"]["ai_history"] == 1
+    msg = feed_sampler.format_sync_confirmation_message(res)
+    assert "样本不足" in msg

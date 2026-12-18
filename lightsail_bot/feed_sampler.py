@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import datetime
 import json
 import logging
@@ -28,6 +29,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 import requests
@@ -69,6 +71,10 @@ CATEGORY_LABELS: dict[str, str] = {
 
 MIN_WEEKLY_VALID_SAMPLES = 30
 DEFAULT_SAMPLE_LIMIT = 50
+DEFAULT_MAX_DURATION_SEC = 180
+DEFAULT_STEP_TIMEOUT_SEC = 3.0
+DEFAULT_MAX_CONSECUTIVE_MISSES = 5
+DEFAULT_GEMINI_TIMEOUT_SEC = 30.0
 
 # Titles containing conspiracy-style clickbait/narrative markers are downgraded to 'neutral'
 CONSPIRACY_MARKERS: tuple[str, ...] = (
@@ -414,10 +420,14 @@ def _classify_batch_with_gemini(
     items: list[dict[str, Any]],
     gemini_client: Any = None,
     model: str = "gemini-3.5-flash",
-) -> dict[int, str]:
-    """Batch-classify uncertain items with Gemini. Returns {index: category}."""
+    timeout_sec: float = DEFAULT_GEMINI_TIMEOUT_SEC,
+) -> tuple[dict[int, str], bool]:
+    """Batch-classify uncertain items with Gemini under a strict wall-clock timeout.
+
+    Returns ({index: category}, failed_or_timed_out).
+    """
     if not items:
-        return {}
+        return {}, False
 
     client = gemini_client
     if client is None:
@@ -426,14 +436,14 @@ def _classify_batch_with_gemini(
             load_dotenv(os.path.join(BOT_DIR, ".env"))
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
-            logger.warning("GEMINI_API_KEY not set; uncertain feed items will fall back to neutral.")
-            return {}
+            logger.warning("GEMINI_API_KEY not set; uncertain feed items will be marked unknown.")
+            return {}, True
         try:
             from google import genai
             client = genai.Client(api_key=api_key)
         except Exception as e:
             logger.warning(f"Failed to initialize Gemini client for feed_sampler: {e}")
-            return {}
+            return {}, True
 
     payload = [
         {
@@ -459,15 +469,16 @@ def _classify_batch_with_gemini(
         f"视频列表：\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
+    pool = ThreadPoolExecutor(max_workers=1)
     try:
-        resp = client.models.generate_content(model=model, contents=prompt)
+        future = pool.submit(client.models.generate_content, model=model, contents=prompt)
+        resp = future.result(timeout=timeout_sec)
         raw_text = (getattr(resp, "text", None) or "").strip()
-        # Strip markdown fences if present
         raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
         raw_text = re.sub(r"\s*```$", "", raw_text)
         parsed = json.loads(raw_text)
         if not isinstance(parsed, dict):
-            return {}
+            return {}, True
         valid_gemini_cats = set(TARGET_CATEGORIES) | {"neutral", "distraction"}
         result: dict[int, str] = {}
         for k, v in parsed.items():
@@ -478,20 +489,29 @@ def _classify_batch_with_gemini(
             cat = str(v or "").strip().lower()
             if cat in valid_gemini_cats and 0 <= idx < len(items):
                 result[idx] = cat
-        return result
+        return result, False
+    except FuturesTimeoutError:
+        logger.warning(
+            f"⏱️ Gemini batch classification timed out after {timeout_sec}s; "
+            f"degrading {len(items)} uncertain items to unknown."
+        )
+        return {}, True
     except Exception as e:
-        logger.warning(f"Gemini batch classification failed (falling back to neutral): {e}")
-        return {}
+        logger.warning(f"Gemini batch classification failed (degrading uncertain items to unknown): {e}")
+        return {}, True
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def classify_feed_items(
     raw_items: list[dict[str, Any]],
     use_gemini: bool = True,
     gemini_client: Any = None,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_TIMEOUT_SEC,
 ) -> list[dict[str, Any]]:
-    """Classify a list of scraped feed items using rule-first + batch Gemini fallback.
+    """Classify a list of scraped feed items using rule-first + batch Gemini fallback (30s timeout).
 
-    Every output item contains: title, author, tags, category, source ('rule' | 'gemini' | 'unknown').
+    If Gemini times out or fails, rule-classified items are kept and uncertain items become 'unknown'.
     """
     classified: list[dict[str, Any]] = []
     uncertain_indices: list[int] = []
@@ -505,8 +525,8 @@ def classify_feed_items(
             "title": title,
             "author": author,
             "tags": tags,
-            "category": "neutral",
-            "source": "rule",
+            "category": "unknown",
+            "source": "unknown",
         }
         cat, src = classify_item_by_rules(norm_item)
         if cat is not None:
@@ -518,12 +538,15 @@ def classify_feed_items(
         classified.append(norm_item)
 
     if use_gemini and uncertain_payload:
-        gemini_results = _classify_batch_with_gemini(uncertain_payload, gemini_client=gemini_client)
+        gemini_results, failed = _classify_batch_with_gemini(
+            uncertain_payload,
+            gemini_client=gemini_client,
+            timeout_sec=gemini_timeout_sec,
+        )
         for batch_idx, orig_idx in enumerate(uncertain_indices):
             item = classified[orig_idx]
-            g_cat = gemini_results.get(batch_idx)
+            g_cat = gemini_results.get(batch_idx) if not failed else None
             if g_cat:
-                # Guard: never allow conspiracy-titled item to become a target category
                 if has_conspiracy_narrative(item["title"]):
                     item["category"] = "neutral"
                     item["source"] = "rule"
@@ -531,8 +554,12 @@ def classify_feed_items(
                     item["category"] = g_cat
                     item["source"] = "gemini"
             else:
-                item["category"] = "neutral"
-                item["source"] = "rule"
+                item["category"] = "unknown"
+                item["source"] = "unknown"
+    elif uncertain_indices:
+        for orig_idx in uncertain_indices:
+            classified[orig_idx]["category"] = "unknown"
+            classified[orig_idx]["source"] = "unknown"
 
     return classified
 
@@ -1079,11 +1106,18 @@ async def _raise_if_blocked(
 async def scrape_douyin_recommend_feed(
     auth_file: str,
     limit: int = DEFAULT_SAMPLE_LIMIT,
+    max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
+    step_timeout_sec: float = DEFAULT_STEP_TIMEOUT_SEC,
+    max_consecutive_misses: int = DEFAULT_MAX_CONSECUTIVE_MISSES,
 ) -> list[dict[str, Any]]:
     """Open Douyin recommendation feed with douyin_auth.json, quickly scroll to capture up to
     `limit` items (title/author/tags) without clicking or dwelling.
 
-    Raises FeedAuthOrCaptchaError immediately on captcha/login failure (no retry).
+    Guardrails:
+    - Total wall-clock cap: max_duration_sec (default 180s); returns collected items on timeout.
+    - Per-step wait/action cap: step_timeout_sec (default 3s).
+    - Stops early after max_consecutive_misses (default 5) consecutive steps with no new title.
+    - Raises FeedAuthOrCaptchaError immediately on captcha/login failure (no retry).
     """
     if not os.path.exists(auth_file):
         raise FeedAuthOrCaptchaError("missing_auth", f"找不到登录态文件: {auth_file}")
@@ -1097,6 +1131,7 @@ async def scrape_douyin_recommend_feed(
     except ImportError:
         logger.warning("playwright_stealth not installed; continuing with standard Chromium flags.")
 
+    deadline = time.monotonic() + max_duration_sec
     collected: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
@@ -1173,7 +1208,7 @@ async def scrape_douyin_recommend_feed(
                     return
                 try:
                     url = response.url or ""
-                    if "/aweme/v1/web/tab/feed" not in url and "/aweme/v1/web/feed" not in url:
+                    if not any(p in url for p in ("/aweme/v1/web/tab/feed", "/aweme/v1/web/feed", "/aweme/v1/web/module/feed")):
                         return
                     if response.status != 200:
                         return
@@ -1216,52 +1251,88 @@ async def scrape_douyin_recommend_feed(
             logger.info(f"📍 Recommend feed ready: url={page.url} | initial_items={len(collected)}")
             await _raise_if_blocked(page, len(collected) + (1 if await page.query_selector('[data-e2e="feed-active-video"]') else 0))
 
-            # Fast scroll without clicking or dwelling; stop as soon as we have `limit` items
+            # Fast scroll without clicking or dwelling; bounded by 180s total, 3s/step, 5 consecutive misses
             stagnant_steps = 0
             max_steps = limit + 25
-            for _ in range(max_steps):
+            for step_idx in range(1, max_steps + 1):
                 if len(collected) >= limit:
+                    break
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        f"⏱️ 采样达到总时长上限 ({max_duration_sec:.0f}s)，提前结束（已抓到 {len(collected)}/{limit} 条）。"
+                    )
                     break
                 prev_len = len(collected)
 
-                # Extract currently visible active video card as fallback if API didn't yield enough
+                # Extract currently visible active video card (3s timeout cap)
                 try:
-                    dom_item = await page.evaluate(
-                        """() => {
-                            const active = document.querySelector('[data-e2e="feed-active-video"]') || document;
-                            const descEl = active.querySelector('[data-e2e="video-desc"], .video-info-detail, .arnSiSbK');
-                            const authorEl = active.querySelector('[data-e2e="feed-video-nickname"], .account-name, .Nu66P_ba');
-                            const title = descEl ? (descEl.innerText || '').trim() : '';
-                            const author = authorEl ? (authorEl.innerText || '').trim().replace(/^@/, '') : '';
-                            return { title, author };
-                        }"""
+                    dom_item = await asyncio.wait_for(
+                        page.evaluate(
+                            """() => {
+                                const active = document.querySelector('[data-e2e="feed-active-video"]') || document;
+                                const descEl = active.querySelector('[data-e2e="video-desc"], .video-info-detail, .arnSiSbK');
+                                const authorEl = active.querySelector('[data-e2e="feed-video-nickname"], .account-name, .Nu66P_ba');
+                                const title = descEl ? (descEl.innerText || '').trim() : '';
+                                const author = authorEl ? (authorEl.innerText || '').trim().replace(/^@/, '') : '';
+                                return { title, author };
+                            }"""
+                        ),
+                        timeout=step_timeout_sec,
                     )
                     if isinstance(dom_item, dict):
                         t = str(dom_item.get("title") or "").strip()
                         a = str(dom_item.get("author") or "").strip()
                         if t or a:
                             _add_items([{"id": "", "title": t, "author": a, "tags": _extract_hashtags(t)}])
+                except asyncio.TimeoutError:
+                    logger.warning(f"⚠️ 第 {step_idx} 步读取标题超时 ({step_timeout_sec}s)")
                 except Exception:
                     pass
 
-                if len(collected) >= limit:
+                if len(collected) > prev_len:
+                    stagnant_steps = 0
+                    logger.info(f"📥 采样进度：第 {len(collected)}/{limit} 条")
+                else:
+                    stagnant_steps += 1
+                    logger.info(
+                        f"⏭️ 第 {step_idx} 步未抓到新标题（连续未命中 {stagnant_steps}/{max_consecutive_misses}，当前 {len(collected)}/{limit} 条）"
+                    )
+                    if stagnant_steps >= max_consecutive_misses:
+                        logger.warning(
+                            f"🛑 连续 {max_consecutive_misses} 步未抓到新标题，提前结束采样（共 {len(collected)}/{limit} 条）。"
+                        )
+                        break
+
+                if len(collected) >= limit or time.monotonic() >= deadline:
                     break
 
-                # Fast ArrowDown scroll (no click, no dwell)
+                # Advance to next feed item (strictly bounded by step_timeout_sec = 3s)
+                advanced = False
                 try:
-                    await page.keyboard.press("ArrowDown")
+                    next_btn = await asyncio.wait_for(
+                        page.query_selector(
+                            '[data-e2e="video-switch-next-arrow"], .xgplayer-playswitch-next'
+                        ),
+                        timeout=min(1.5, step_timeout_sec),
+                    )
+                    if next_btn is not None:
+                        await asyncio.wait_for(next_btn.click(timeout=1500), timeout=step_timeout_sec)
+                        advanced = True
                 except Exception:
-                    await page.mouse.wheel(0, 900)
-                await page.wait_for_timeout(750)
+                    pass
+                if not advanced:
+                    try:
+                        await asyncio.wait_for(page.mouse.move(640, 360), timeout=1.0)
+                        await asyncio.wait_for(page.mouse.wheel(0, 600), timeout=1.0)
+                        await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=1.0)
+                    except Exception:
+                        pass
+                await page.wait_for_timeout(850)
 
-                await _raise_if_blocked(page, len(collected))
-
-                if len(collected) == prev_len:
-                    stagnant_steps += 1
-                    if stagnant_steps >= 12:
-                        break
-                else:
-                    stagnant_steps = 0
+                try:
+                    await asyncio.wait_for(_raise_if_blocked(page, len(collected)), timeout=step_timeout_sec)
+                except asyncio.TimeoutError:
+                    logger.warning(f"⚠️ 第 {step_idx} 步风控检测超时 ({step_timeout_sec}s)，继续下一步")
 
             await context.close()
         finally:
@@ -1283,6 +1354,102 @@ def resolve_auth_file(auth_file: str | None = None) -> str:
     return bot_auth
 
 
+def save_raw_sample_json(
+    sample_date: str,
+    raw_items: list[dict[str, Any]],
+    raw_path: str | None = None,
+    sampled_at: datetime.datetime | None = None,
+) -> str:
+    """Persist raw scraped items to disk BEFORE classification so failed classification/sync can be rerun without re-scraping."""
+    target = raw_path or os.path.join(BOT_DIR, "logs", f"raw_feed_{sample_date}.json")
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ts = (sampled_at.astimezone(SG_TZ) if sampled_at else now_sg()).isoformat()
+    payload = {
+        "sample_date": sample_date,
+        "sampled_at": ts,
+        "raw_items": raw_items,
+    }
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    logger.info(f"💾 原始采样已落盘 ({len(raw_items)} 条): {target}")
+    return target
+
+
+def classify_and_persist_raw_items(
+    sample_date: str,
+    raw_items: list[dict[str, Any]],
+    db_path: str | None = None,
+    use_gemini: bool = True,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_TIMEOUT_SEC,
+    sampled_at: datetime.datetime | None = None,
+    export_json_path: str | None = None,
+    raw_json_path: str | None = None,
+) -> dict[str, Any]:
+    """Classify raw_items, export classified JSON if requested, and upsert into SQLite feed_samples."""
+    current = sampled_at.astimezone(SG_TZ) if sampled_at else now_sg()
+    classified = classify_feed_items(
+        raw_items,
+        use_gemini=use_gemini,
+        gemini_timeout_sec=gemini_timeout_sec,
+    )
+    export_items = [to_export_item(it) for it in classified]
+    if export_json_path:
+        export_sample_json(sample_date, export_items, export_json_path, sampled_at=current)
+
+    store = FeedSampleStore(db_path=db_path)
+    saved = store.save_sample(sample_date=sample_date, items=export_items, sampled_at=current)
+    summary = summarize_classified_items(export_items)
+    sufficient = summary["valid_count"] >= MIN_WEEKLY_VALID_SAMPLES
+
+    logger.info(
+        f"📊 feed_sampler done ({sample_date}): total={summary['total_count']}, "
+        f"valid={summary['valid_count']} (sufficient={sufficient}), unknown={summary['unknown_count']}, "
+        f"target={summary['target_pct']}%, distraction={summary['distraction_pct']}%, "
+        f"sources={summary['sources']}"
+    )
+    return {
+        "ok": True,
+        "sample_date": sample_date,
+        "sufficient": sufficient,
+        "summary": summary,
+        "record": saved,
+        "export_json_path": export_json_path,
+        "raw_json_path": raw_json_path,
+    }
+
+
+def reclassify_from_raw_json(
+    raw_json_path: str,
+    db_path: str | None = None,
+    use_gemini: bool = True,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_TIMEOUT_SEC,
+    export_json_path: str | None = None,
+) -> dict[str, Any]:
+    """Re-run classification & persistence from a previously saved raw_feed_<date>.json without re-scraping."""
+    with open(raw_json_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    sample_date = str(payload["sample_date"]).strip()
+    raw_items = payload.get("raw_items") or []
+    sampled_at: datetime.datetime | None = None
+    if payload.get("sampled_at"):
+        try:
+            sampled_at = datetime.datetime.fromisoformat(str(payload["sampled_at"]))
+        except Exception:
+            sampled_at = None
+    return classify_and_persist_raw_items(
+        sample_date=sample_date,
+        raw_items=raw_items,
+        db_path=db_path,
+        use_gemini=use_gemini,
+        gemini_timeout_sec=gemini_timeout_sec,
+        sampled_at=sampled_at,
+        export_json_path=export_json_path,
+        raw_json_path=raw_json_path,
+    )
+
+
 async def run_feed_sample(
     auth_file: str | None = None,
     db_path: str | None = None,
@@ -1291,8 +1458,13 @@ async def run_feed_sample(
     notify_on_auth_error: bool = True,
     now: datetime.datetime | None = None,
     export_json_path: str | None = None,
+    raw_json_path: str | None = None,
+    max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
+    step_timeout_sec: float = DEFAULT_STEP_TIMEOUT_SEC,
+    max_consecutive_misses: int = DEFAULT_MAX_CONSECUTIVE_MISSES,
+    gemini_timeout_sec: float = DEFAULT_GEMINI_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """End-to-end sample + classify + persist into SQLite feed_samples (and optional JSON export).
+    """End-to-end sample -> save raw JSON -> classify (30s Gemini cap) -> persist into SQLite feed_samples.
 
     On captcha or login expiry: stops immediately, notifies Telegram ONCE, never retries.
     """
@@ -1301,7 +1473,13 @@ async def run_feed_sample(
     sample_date = today_sg_str(current)
 
     try:
-        raw_items = await scrape_douyin_recommend_feed(auth_file=target_auth, limit=limit)
+        raw_items = await scrape_douyin_recommend_feed(
+            auth_file=target_auth,
+            limit=limit,
+            max_duration_sec=max_duration_sec,
+            step_timeout_sec=step_timeout_sec,
+            max_consecutive_misses=max_consecutive_misses,
+        )
     except FeedAuthOrCaptchaError as e:
         logger.error(f"feed_sampler stopped immediately ({e.kind}): {e.detail}")
         if notify_on_auth_error:
@@ -1315,33 +1493,34 @@ async def run_feed_sample(
             )
         return {"ok": False, "error": e.kind, "detail": e.detail, "sample_date": sample_date}
 
-    classified = classify_feed_items(raw_items, use_gemini=use_gemini)
-    export_items = [to_export_item(it) for it in classified]
-    if export_json_path:
-        export_sample_json(sample_date, export_items, export_json_path, sampled_at=current)
-
-    store = FeedSampleStore(db_path=db_path)
-    saved = store.save_sample(sample_date=sample_date, items=export_items, sampled_at=current)
-    summary = summarize_classified_items(export_items)
-
-    logger.info(
-        f"📊 feed_sampler done ({sample_date}): total={summary['total_count']}, "
-        f"valid={summary['valid_count']}, unknown={summary['unknown_count']}, "
-        f"target={summary['target_pct']}%, distraction={summary['distraction_pct']}%, "
-        f"sources={summary['sources']}"
+    # Always persist raw scraped items to disk BEFORE classification/sync
+    saved_raw_path = save_raw_sample_json(
+        sample_date=sample_date,
+        raw_items=raw_items,
+        raw_path=raw_json_path,
+        sampled_at=current,
     )
-    return {
-        "ok": True,
-        "sample_date": sample_date,
-        "summary": summary,
-        "record": saved,
-        "export_json_path": export_json_path,
-    }
+
+    return classify_and_persist_raw_items(
+        sample_date=sample_date,
+        raw_items=raw_items,
+        db_path=db_path,
+        use_gemini=use_gemini,
+        gemini_timeout_sec=gemini_timeout_sec,
+        sampled_at=current,
+        export_json_path=export_json_path,
+        raw_json_path=saved_raw_path,
+    )
 
 
 def format_sync_confirmation_message(result: dict[str, Any]) -> str:
     """Format concise Telegram confirmation after local sample is synced into Lightsail habit.db."""
     s = result["summary"]
+    if s["valid_count"] < MIN_WEEKLY_VALID_SAMPLES:
+        return (
+            f"⚠️ 抖音推荐流采样已同步（{result['sample_date']}）\n"
+            f"• 样本不足：有效 {s['valid_count']} 条 < {MIN_WEEKLY_VALID_SAMPLES} 条（共 {s['total_count']} 条，unknown {s['unknown_count']}），不计占比。"
+        )
     pcts = s["by_target_pct"]
     sub_parts = " / ".join(f"{CATEGORY_LABELS[c]} {pcts[c]}%" for c in TARGET_CATEGORIES)
     return (
@@ -1433,6 +1612,7 @@ def _cli_main() -> None:
     parser.add_argument("--delete-after-import", action="store_true", help="Delete JSON file after successful import")
     parser.add_argument("--notify-sync", action="store_true", help="Send Telegram confirmation after import")
     parser.add_argument("--sync-lightsail", action="store_true", help="Run local sample, export JSON, and sync to Lightsail")
+    parser.add_argument("--reclassify-raw", default="", help="Re-classify & persist from saved raw_feed_<date>.json")
     parser.add_argument("--no-gemini", action="store_true", help="Disable Gemini fallback (rules only)")
     args = parser.parse_args()
 
@@ -1453,16 +1633,30 @@ def _cli_main() -> None:
         created_tmp = True
 
     try:
-        res = asyncio.run(
-            run_feed_sample(
-                limit=args.limit,
+        if args.reclassify_raw:
+            res = reclassify_from_raw_json(
+                args.reclassify_raw,
                 use_gemini=not args.no_gemini,
                 export_json_path=tmp_json_path or None,
             )
-        )
+        else:
+            res = asyncio.run(
+                run_feed_sample(
+                    limit=args.limit,
+                    use_gemini=not args.no_gemini,
+                    export_json_path=tmp_json_path or None,
+                )
+            )
         print(format_sample_report(res))
         if args.sync_lightsail and res.get("ok") and tmp_json_path:
-            sync_sample_json_to_lightsail(tmp_json_path, res["sample_date"])
+            if res["summary"]["valid_count"] >= MIN_WEEKLY_VALID_SAMPLES:
+                sync_sample_json_to_lightsail(tmp_json_path, res["sample_date"])
+            else:
+                logger.warning(
+                    f"⚠️ 有效样本不足 {MIN_WEEKLY_VALID_SAMPLES} 条（仅 {res['summary']['valid_count']} 条），"
+                    f"仍同步记录到 Lightsail 并标注样本不足。"
+                )
+                sync_sample_json_to_lightsail(tmp_json_path, res["sample_date"])
     finally:
         if created_tmp and tmp_json_path and os.path.exists(tmp_json_path):
             try:
