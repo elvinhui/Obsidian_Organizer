@@ -620,14 +620,31 @@ def export_sample_json(
 def import_sample_json(
     json_path: str,
     db_path: str | None = None,
+    classify_uncertain: bool = False,
 ) -> dict[str, Any]:
-    """Import a sample JSON file and upsert ONLY its sample_date row into SQLite feed_samples."""
+    """Import a sample JSON file and upsert ONLY its sample_date row into SQLite feed_samples.
+
+    When classify_uncertain=True (e.g. on Lightsail where GEMINI_API_KEY is active), any items
+    with non-empty title still marked unknown are batch-classified with Gemini (30s timeout) first.
+    """
     with open(json_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
     if not isinstance(payload, dict) or not payload.get("sample_date"):
         raise ValueError(f"Invalid feed sample JSON: {json_path}")
     sample_date = str(payload["sample_date"]).strip()
     raw_items = payload.get("items") or []
+    if classify_uncertain and raw_items:
+        to_reclassify_idx = [
+            i for i, it in enumerate(raw_items)
+            if _resolve_effective_category(it) == "unknown"
+            and (str(it.get("title") or "").strip() or it.get("tags"))
+        ]
+        if to_reclassify_idx:
+            sub_raw = [raw_items[i] for i in to_reclassify_idx]
+            sub_cls = classify_feed_items(sub_raw, use_gemini=True)
+            for idx, cls_it in zip(to_reclassify_idx, sub_cls):
+                raw_items[idx] = to_export_item(cls_it)
+
     sampled_at_dt: datetime.datetime | None = None
     if payload.get("sampled_at"):
         try:
@@ -940,6 +957,26 @@ def _extract_hashtags(text: str) -> list[str]:
     return [m.strip() for m in re.findall(r"#([^\s#@]+)", text or "") if m.strip()]
 
 
+def _clean_dom_title(title: str, author: str = "") -> str:
+    """Strip '@author · 19小时前' header lines from DOM-extracted descriptions so dedup matches API items."""
+    lines = [ln.strip() for ln in (title or "").splitlines() if ln.strip()]
+    while lines:
+        first = lines[0]
+        if first.startswith("@") or first.startswith("·") or first == author or re.match(r"^\d+人共创$", first):
+            lines.pop(0)
+            continue
+        break
+    return "\n".join(lines).strip()
+
+
+def _dedup_fingerprint(title: str, author: str) -> str:
+    core = re.sub(r"\s+", "", _clean_dom_title(title, author))[:30]
+    a = re.sub(r"\s+", "", author or "")
+    if not core and not a:
+        return ""
+    return f"{a}::{core}"
+
+
 def _parse_aweme_list(aweme_list: list[Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for aw in aweme_list or []:
@@ -1134,45 +1171,57 @@ async def scrape_douyin_recommend_feed(
     deadline = time.monotonic() + max_duration_sec
     collected: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_fps: set[str] = set()
 
     def _add_items(candidates: list[dict[str, Any]]) -> None:
         for it in candidates:
             if len(collected) >= limit:
                 break
-            key = it.get("id") or f"{it.get('author', '')}::{it.get('title', '')}"
-            if key and key != "::" and key in seen_ids:
+            raw_title = it.get("title", "")
+            author = it.get("author", "")
+            clean_title = _clean_dom_title(raw_title, author)
+            key = it.get("id") or ""
+            fp = _dedup_fingerprint(clean_title, author)
+            if key and key in seen_ids:
                 continue
-            if key and key != "::":
+            if fp and fp in seen_fps:
+                continue
+            if key:
                 seen_ids.add(key)
+            if fp:
+                seen_fps.add(fp)
             collected.append(
                 {
-                    "title": it.get("title", ""),
-                    "author": it.get("author", ""),
+                    "title": clean_title,
+                    "author": author,
                     "tags": it.get("tags", []),
                 }
             )
 
+    launch_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--mute-audio",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-breakpad",
+        "--disable-component-update",
+        "--disable-features=Translate,OptimizationHints,MediaRouter",
+    ]
+    if sys.platform != "win32":
+        # Low-memory VPS caps only on Linux nano instances; never starve desktop Windows V8 heap
+        launch_args.extend(["--renderer-process-limit=1", "--js-flags=--max-old-space-size=128"])
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-software-rasterizer",
-                "--mute-audio",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--renderer-process-limit=1",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-breakpad",
-                "--disable-component-update",
-                "--disable-features=Translate,OptimizationHints,MediaRouter",
-                "--js-flags=--max-old-space-size=128",
-            ],
+            args=launch_args,
         )
         try:
             context = await browser.new_context(
@@ -1562,7 +1611,7 @@ def sync_sample_json_to_lightsail(
     remote_cmd = (
         f"cd {remote_repo} && "
         f"{remote_repo}/lightsail_bot/venv/bin/python lightsail_bot/feed_sampler.py "
-        f"--import-json {remote_tmp} --delete-after-import --notify-sync"
+        f"--import-json {remote_tmp} --classify-uncertain --delete-after-import --notify-sync"
     )
     logger.info(f"🔄 Upserting into Lightsail habit.db via SSH...")
     subprocess.run(
@@ -1609,6 +1658,7 @@ def _cli_main() -> None:
     parser.add_argument("--limit", type=int, default=DEFAULT_SAMPLE_LIMIT, help="Max items to sample (default 50)")
     parser.add_argument("--export-json", default="", help="Optional path to export sample JSON")
     parser.add_argument("--import-json", default="", help="Import sample JSON and upsert into habit.db")
+    parser.add_argument("--classify-uncertain", action="store_true", help="Run Gemini on unknown-with-title items during import")
     parser.add_argument("--delete-after-import", action="store_true", help="Delete JSON file after successful import")
     parser.add_argument("--notify-sync", action="store_true", help="Send Telegram confirmation after import")
     parser.add_argument("--sync-lightsail", action="store_true", help="Run local sample, export JSON, and sync to Lightsail")
@@ -1617,7 +1667,7 @@ def _cli_main() -> None:
     args = parser.parse_args()
 
     if args.import_json:
-        res = import_sample_json(args.import_json)
+        res = import_sample_json(args.import_json, classify_uncertain=args.classify_uncertain)
         print(format_sample_report(res))
         if args.notify_sync:
             _notify_telegram_once(format_sync_confirmation_message(res))
