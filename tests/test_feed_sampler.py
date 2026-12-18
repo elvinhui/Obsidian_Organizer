@@ -176,3 +176,75 @@ def test_captcha_stops_immediately_and_notifies_once(tmp_path, monkeypatch):
     assert res["error"] == "captcha"
     assert len(alerts) == 1
     assert "验证码" in alerts[0]
+
+
+def test_login_text_with_yanzhengma_does_not_false_trigger_captcha():
+    class FakePage:
+        url = "https://www.douyin.com/?recommend=1"
+
+        async def title(self):
+            return "抖音-记录美好生活"
+
+        async def evaluate(self, script, *args):
+            if "querySelector" in script:
+                return ""
+            return "推荐 关注 朋友 我的 验证码登录 获取验证码 登录后查看更多精彩"
+
+    # When feed items exist (collected_count > 0), '验证码登录' must NOT trigger captcha or login_expired
+    result = asyncio.run(feed_sampler._detect_captcha_or_login_block(FakePage(), collected_count=5))
+    assert result is None
+
+
+def test_slider_captcha_container_triggers_with_signal_log_and_debug_files(tmp_path, caplog):
+    import logging
+
+    class FakeCaptchaPage:
+        url = "https://www.douyin.com/?recommend=1"
+
+        async def title(self):
+            return "抖音安全验证"
+
+        async def evaluate(self, script, *args):
+            if "querySelector" in script:
+                return "div#captcha_container.captcha_verify_container"
+            return "请完成下列验证 拖动滑块"
+
+        async def screenshot(self, path):
+            with open(path, "wb") as f:
+                f.write(b"PNG_FAKE_BYTES")
+
+        async def content(self):
+            return "<html><body>" + ("A" * 3000) + "</body></html>"
+
+    with caplog.at_level(logging.WARNING, logger="feed_sampler"):
+        raised = None
+        try:
+            asyncio.run(
+                feed_sampler._raise_if_blocked(
+                    FakeCaptchaPage(),
+                    collected_count=5,
+                    logs_dir=str(tmp_path),
+                )
+            )
+        except FeedAuthOrCaptchaError as e:
+            raised = e
+
+    assert raised is not None
+    assert raised.kind == "captcha"
+    assert "dom:div#captcha_container.captcha_verify_container" in raised.detail
+    assert "抖音安全验证" in raised.detail
+    assert "https://www.douyin.com/?recommend=1" in raised.detail
+
+    # Log must include matched signal, page title, and URL
+    assert any(
+        "dom:div#captcha_container.captcha_verify_container" in rec.message
+        and "抖音安全验证" in rec.message
+        for rec in caplog.records
+    )
+
+    # Debug .png and .html (<= 2000 chars) must be saved
+    pngs = list(tmp_path.glob("captcha_debug_*.png"))
+    htmls = list(tmp_path.glob("captcha_debug_*.html"))
+    assert len(pngs) == 1
+    assert len(htmls) == 1
+    assert len(htmls[0].read_text(encoding="utf-8")) == 2000

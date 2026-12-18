@@ -312,17 +312,25 @@ RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-CAPTCHA_SIGNATURES: tuple[str, ...] = (
+CAPTCHA_TEXT_SIGNATURES: tuple[str, ...] = (
     "安全验证",
     "请完成下列验证",
     "拖动滑块",
+    "滑块验证",
     "拼图验证",
     "点选验证",
-    "验证码",
-    "captcha",
-    "secsdk",
     "vc-captcha",
+)
+
+CAPTCHA_DOM_SELECTOR = (
+    '#captcha_container, .captcha_verify_container, '
+    'iframe[src*="verify"], iframe[src*="captcha"]'
+)
+
+CAPTCHA_URL_SIGNATURES: tuple[str, ...] = (
     "verifycenter",
+    "/verify",
+    "captcha",
 )
 
 LOGIN_EXPIRED_SIGNATURES: tuple[str, ...] = (
@@ -852,29 +860,126 @@ def _parse_aweme_list(aweme_list: list[Any]) -> list[dict[str, Any]]:
     return items
 
 
-async def _detect_captcha_or_login_block(page: Any, collected_count: int) -> str | None:
-    """Inspect page URL/content for captcha or blocking login wall."""
+async def _save_captcha_debug_artifacts(
+    page: Any,
+    logs_dir: str | None = None,
+    now: datetime.datetime | None = None,
+) -> tuple[str | None, str | None]:
+    """Save screenshot and first 2000 chars of HTML to lightsail_bot/logs/captcha_debug_<ts>.png/.html."""
+    target_dir = logs_dir or os.path.join(BOT_DIR, "logs")
+    os.makedirs(target_dir, exist_ok=True)
+    ts = (now.astimezone(SG_TZ) if now else now_sg()).strftime("%Y%m%d_%H%M%S")
+    png_path = os.path.join(target_dir, f"captcha_debug_{ts}.png")
+    html_path = os.path.join(target_dir, f"captcha_debug_{ts}.html")
+
+    saved_png: str | None = None
+    saved_html: str | None = None
     try:
-        url_lower = (page.url or "").lower()
-        if any(k in url_lower for k in ("verify", "captcha", "passport")):
-            return "captcha"
+        await page.screenshot(path=png_path)
+        saved_png = png_path
+    except Exception as e:
+        logger.warning(f"Failed to save captcha debug screenshot: {e}")
+
+    try:
+        html_content = await page.content()
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write((html_content or "")[:2000])
+        saved_html = html_path
+    except Exception as e:
+        logger.warning(f"Failed to save captcha debug HTML: {e}")
+
+    return saved_png, saved_html
+
+
+async def _detect_captcha_or_login_block(
+    page: Any,
+    collected_count: int,
+) -> dict[str, str] | None:
+    """Inspect page URL, DOM containers, and visible text for explicit captcha or blocking login wall.
+
+    Broad words like '验证码' are intentionally excluded so '验证码登录' never false-triggers captcha.
+    Returns dict {kind, matched_signal, title, url} or None.
+    """
+    try:
+        url = str(getattr(page, "url", "") or "")
+        url_lower = url.lower()
+        try:
+            page_title = str(await page.title() or "").strip()
+        except Exception:
+            page_title = ""
+
+        for sig in CAPTCHA_URL_SIGNATURES:
+            if sig in url_lower:
+                return {
+                    "kind": "captcha",
+                    "matched_signal": f"url:{sig}",
+                    "title": page_title,
+                    "url": url,
+                }
+
+        matched_dom = await page.evaluate(
+            """(sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return '';
+                const id = el.id ? '#' + el.id : '';
+                const cls = typeof el.className === 'string' && el.className.trim()
+                    ? '.' + el.className.trim().split(/\\s+/).join('.')
+                    : '';
+                return (el.tagName || 'EL').toLowerCase() + id + cls;
+            }""",
+            CAPTCHA_DOM_SELECTOR,
+        )
+        if matched_dom:
+            return {
+                "kind": "captcha",
+                "matched_signal": f"dom:{matched_dom}",
+                "title": page_title,
+                "url": url,
+            }
+
         body_text = await page.evaluate(
             "() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '')"
         )
         lowered = (body_text or "").lower()
-        if any(sig in lowered for sig in CAPTCHA_SIGNATURES):
-            return "captcha"
-        # Check captcha iframe/dom container
-        has_captcha_dom = await page.evaluate(
-            "() => Boolean(document.querySelector('#captcha_container, .captcha_verify_container, iframe[src*=\"verify\"], iframe[src*=\"captcha\"]'))"
-        )
-        if has_captcha_dom:
-            return "captcha"
-        if collected_count == 0 and any(sig in lowered for sig in LOGIN_EXPIRED_SIGNATURES):
-            return "login_expired"
+        for sig in CAPTCHA_TEXT_SIGNATURES:
+            if sig in lowered:
+                return {
+                    "kind": "captcha",
+                    "matched_signal": f"text:{sig}",
+                    "title": page_title,
+                    "url": url,
+                }
+
+        if collected_count == 0:
+            for sig in LOGIN_EXPIRED_SIGNATURES:
+                if sig in lowered:
+                    return {
+                        "kind": "login_expired",
+                        "matched_signal": f"text:{sig}",
+                        "title": page_title,
+                        "url": url,
+                    }
     except Exception:
         pass
     return None
+
+
+async def _raise_if_blocked(
+    page: Any,
+    collected_count: int,
+    logs_dir: str | None = None,
+) -> None:
+    """Check for captcha/login block; if triggered, log exact signal, save debug artifacts, and raise."""
+    block = await _detect_captcha_or_login_block(page, collected_count)
+    if not block:
+        return
+    png_path, html_path = await _save_captcha_debug_artifacts(page, logs_dir=logs_dir)
+    detail = (
+        f"signal={block['matched_signal']} | title={block['title']!r} | "
+        f"url={block['url']} | png={png_path} | html={html_path}"
+    )
+    logger.warning(f"🚨 feed_sampler block detected ({block['kind']}): {detail}")
+    raise FeedAuthOrCaptchaError(block["kind"], detail)
 
 
 async def scrape_douyin_recommend_feed(
@@ -975,13 +1080,18 @@ async def scrape_douyin_recommend_feed(
                 if collected:
                     break
                 await page.wait_for_timeout(1000)
-                block = await _detect_captcha_or_login_block(page, len(collected))
+                # Only check captcha (not login_expired yet) while initial feed API is still loading
+                block = await _detect_captcha_or_login_block(page, collected_count=1)
                 if block:
-                    raise FeedAuthOrCaptchaError(block, f"url={page.url}")
+                    png_path, html_path = await _save_captcha_debug_artifacts(page)
+                    detail = (
+                        f"signal={block['matched_signal']} | title={block['title']!r} | "
+                        f"url={block['url']} | png={png_path} | html={html_path}"
+                    )
+                    logger.warning(f"🚨 feed_sampler block detected ({block['kind']}): {detail}")
+                    raise FeedAuthOrCaptchaError(block["kind"], detail)
 
-            block = await _detect_captcha_or_login_block(page, len(collected))
-            if block:
-                raise FeedAuthOrCaptchaError(block, f"url={page.url}")
+            await _raise_if_blocked(page, len(collected))
 
             # Fast scroll without clicking or dwelling; stop as soon as we have `limit` items
             stagnant_steps = 0
@@ -1021,9 +1131,7 @@ async def scrape_douyin_recommend_feed(
                     await page.mouse.wheel(0, 900)
                 await page.wait_for_timeout(750)
 
-                block = await _detect_captcha_or_login_block(page, len(collected))
-                if block:
-                    raise FeedAuthOrCaptchaError(block, f"url={page.url}")
+                await _raise_if_blocked(page, len(collected))
 
                 if len(collected) == prev_len:
                     stagnant_steps += 1
