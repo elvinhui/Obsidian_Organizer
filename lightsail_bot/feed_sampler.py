@@ -1236,19 +1236,20 @@ async def scrape_douyin_recommend_feed(
             if stealth_cls is not None:
                 await stealth_cls().apply_stealth_async(page)
 
-            # Abort heavy video/audio/font downloads so 512MB Lightsail VPS never swap-thrashes on autoplay
-            async def _block_heavy_media(route: Any) -> None:
-                try:
-                    rtype = route.request.resource_type
-                    url = (route.request.url or "").lower()
-                    if rtype in ("media", "font") or ".mp4" in url or ".m3u8" in url or "video/tos" in url:
-                        await route.abort()
-                        return
-                except Exception:
-                    pass
-                await route.continue_()
+            # Only abort heavy media on low-RAM Linux VPS; on desktop Windows, aborting media puts xgplayer in error state and blocks ArrowDown
+            if sys.platform != "win32":
+                async def _block_heavy_media(route: Any) -> None:
+                    try:
+                        rtype = route.request.resource_type
+                        url = (route.request.url or "").lower()
+                        if rtype in ("media", "font") or ".mp4" in url or ".m3u8" in url or "video/tos" in url:
+                            await route.abort()
+                            return
+                    except Exception:
+                        pass
+                    await route.continue_()
 
-            await page.route("**/*", _block_heavy_media)
+                await page.route("**/*", _block_heavy_media)
 
             collecting_active = False
 
