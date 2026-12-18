@@ -969,8 +969,15 @@ async def scrape_douyin_recommend_feed(
             page.on("response", _on_response)
 
             logger.info("🌐 Opening Douyin recommendation feed (read-only fast scroll)...")
-            await page.goto("https://www.douyin.com/?recommend=1", wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(3500)
+            # Use wait_until="commit" so Lightsail (SG) doesn't stall on slow mainland analytics scripts
+            await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
+            for _ in range(12):
+                if collected:
+                    break
+                await page.wait_for_timeout(1000)
+                block = await _detect_captcha_or_login_block(page, len(collected))
+                if block:
+                    raise FeedAuthOrCaptchaError(block, f"url={page.url}")
 
             block = await _detect_captcha_or_login_block(page, len(collected))
             if block:
