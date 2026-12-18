@@ -1302,6 +1302,7 @@ async def scrape_douyin_recommend_feed(
 
             # Fast scroll without clicking or dwelling; bounded by 180s total, 3s/step, 5 consecutive misses
             stagnant_steps = 0
+            last_seen_count = 0
             max_steps = limit + 25
             for step_idx in range(1, max_steps + 1):
                 if len(collected) >= limit:
@@ -1311,7 +1312,6 @@ async def scrape_douyin_recommend_feed(
                         f"⏱️ 采样达到总时长上限 ({max_duration_sec:.0f}s)，提前结束（已抓到 {len(collected)}/{limit} 条）。"
                     )
                     break
-                prev_len = len(collected)
 
                 # Extract currently visible active video card (3s timeout cap)
                 try:
@@ -1338,7 +1338,8 @@ async def scrape_douyin_recommend_feed(
                 except Exception:
                     pass
 
-                if len(collected) > prev_len:
+                if len(collected) > last_seen_count:
+                    last_seen_count = len(collected)
                     stagnant_steps = 0
                     logger.info(f"📥 采样进度：第 {len(collected)}/{limit} 条")
                 else:
