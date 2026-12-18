@@ -40,6 +40,8 @@ LEGACY_HABIT_MAP: dict[str, str] = {
 
 VALID_STATUSES = ("done", "skipped")
 VALID_CADENCE_MODES = ("daily", "alternate", "paused")
+VALID_SHIFT_MODES = ("rotating", "fixed")
+DEFAULT_SHIFT_MODE = "rotating"
 ALTERNATE_WEEKDAYS = (0, 2, 4)  # Monday, Wednesday, Friday
 VALID_FEEDBACK_REASONS = ("bad_time", "useless_content", "too_tired", "forgot")
 
@@ -131,11 +133,17 @@ class HabitStore:
                     sent_at         TEXT NOT NULL,
                     ignored         INTEGER NOT NULL DEFAULT 0,
                     responded_at    TEXT,
-                    response_action TEXT
+                    response_action TEXT,
+                    shift_mode      TEXT NOT NULL DEFAULT 'rotating'
                 );
                 CREATE TABLE IF NOT EXISTS shift_overrides (
                     date       TEXT PRIMARY KEY,
                     shift_type TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shift_mode_settings (
+                    id         INTEGER PRIMARY KEY CHECK (id = 1),
+                    mode       TEXT NOT NULL DEFAULT 'rotating',
+                    updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS push_snoozes (
                     date       TEXT PRIMARY KEY,
@@ -149,12 +157,14 @@ class HabitStore:
                     reduced_notice_pending INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS shift_time_adjustments (
-                    shift_type          TEXT PRIMARY KEY,
+                    shift_mode          TEXT NOT NULL DEFAULT 'rotating',
+                    shift_type          TEXT NOT NULL,
                     adjusted_time       TEXT NOT NULL,
                     base_time           TEXT NOT NULL,
                     reason              TEXT NOT NULL DEFAULT '',
                     updated_at          TEXT NOT NULL,
-                    announced_in_weekly INTEGER NOT NULL DEFAULT 0
+                    announced_in_weekly INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (shift_mode, shift_type)
                 );
                 CREATE TABLE IF NOT EXISTS weekly_feedback (
                     iso_week   TEXT PRIMARY KEY,
@@ -193,6 +203,35 @@ class HabitStore:
                 conn.execute("ALTER TABLE push_log ADD COLUMN responded_at TEXT")
             if "response_action" not in cols:
                 conn.execute("ALTER TABLE push_log ADD COLUMN response_action TEXT")
+            if "shift_mode" not in cols:
+                conn.execute("ALTER TABLE push_log ADD COLUMN shift_mode TEXT NOT NULL DEFAULT 'rotating'")
+
+            adj_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(shift_time_adjustments)").fetchall()
+            }
+            if adj_cols and "shift_mode" not in adj_cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE shift_time_adjustments RENAME TO shift_time_adjustments_legacy;
+                    CREATE TABLE shift_time_adjustments (
+                        shift_mode          TEXT NOT NULL DEFAULT 'rotating',
+                        shift_type          TEXT NOT NULL,
+                        adjusted_time       TEXT NOT NULL,
+                        base_time           TEXT NOT NULL,
+                        reason              TEXT NOT NULL DEFAULT '',
+                        updated_at          TEXT NOT NULL,
+                        announced_in_weekly INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (shift_mode, shift_type)
+                    );
+                    INSERT INTO shift_time_adjustments (
+                        shift_mode, shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                    )
+                    SELECT 'rotating', shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                    FROM shift_time_adjustments_legacy;
+                    DROP TABLE shift_time_adjustments_legacy;
+                    """
+                )
 
     def record_habit(
         self,
@@ -359,18 +398,53 @@ class HabitStore:
         date_str: str,
         shift_type: str,
         now: datetime.datetime | None = None,
+        shift_mode: str | None = None,
     ) -> bool:
         """Record first daily push for date_str. Returns False if already recorded."""
         sent_at = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO push_log (date, shift_type, sent_at)
-                VALUES (?, ?, ?)
+                INSERT OR IGNORE INTO push_log (date, shift_type, sent_at, shift_mode)
+                VALUES (?, ?, ?, ?)
                 """,
-                (date_str, shift_type, sent_at),
+                (date_str, shift_type, sent_at, mode),
             )
         return cur.rowcount == 1
+
+    def get_shift_mode(self) -> str:
+        """Return persisted shift mode ('rotating' | 'fixed'), defaulting to 'rotating'."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT mode FROM shift_mode_settings WHERE id = 1"
+            ).fetchone()
+        if not row or row["mode"] not in VALID_SHIFT_MODES:
+            return DEFAULT_SHIFT_MODE
+        return row["mode"]
+
+    def set_shift_mode(
+        self,
+        mode: str,
+        now: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Persist shift mode ('rotating' | 'fixed') without touching anti-ignore cadence state."""
+        cleaned = (mode or "").strip().lower()
+        if cleaned not in VALID_SHIFT_MODES:
+            raise ValueError(f"Invalid shift mode: {mode}")
+        ts = (now.astimezone(SG_TZ) if now else now_sg()).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shift_mode_settings (id, mode, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    mode = excluded.mode,
+                    updated_at = excluded.updated_at
+                """,
+                (cleaned, ts),
+            )
+        return {"mode": cleaned, "updated_at": ts}
 
     def set_shift_override(self, date_str: str, shift_type: str) -> None:
         with self._connect() as conn:
@@ -830,14 +904,18 @@ class HabitStore:
 
     # -----------------------------------------------------------------------
     # Anti-ignore v2: shift time auto-tuning (>=14d, ±1h), response stats, weekly feedback
+    # Separated by shift_mode ('rotating' | 'fixed') so modes never pollute each other.
     # -----------------------------------------------------------------------
-    def get_shift_time_adjustments(self) -> dict[str, dict[str, Any]]:
+    def get_shift_time_adjustments(self, shift_mode: str | None = None) -> dict[str, dict[str, Any]]:
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                SELECT shift_mode, shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
                 FROM shift_time_adjustments
-                """
+                WHERE shift_mode = ?
+                """,
+                (mode,),
             ).fetchall()
         return {r["shift_type"]: dict(r) for r in rows}
 
@@ -849,8 +927,10 @@ class HabitStore:
         reason: str = "",
         now: datetime.datetime | None = None,
         announced_in_weekly: bool = False,
+        shift_mode: str | None = None,
     ) -> dict[str, Any]:
         """Persist a shift push-time adjustment clamped strictly within base_time ± 60 min."""
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         base_min = _hhmm_to_minutes(base_time)
         req_min = _hhmm_to_minutes(adjusted_time)
         clamped_min = max(base_min - 60, min(base_min + 60, req_min))
@@ -860,34 +940,40 @@ class HabitStore:
             conn.execute(
                 """
                 INSERT INTO shift_time_adjustments (
-                    shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(shift_type) DO UPDATE SET
+                    shift_mode, shift_type, adjusted_time, base_time, reason, updated_at, announced_in_weekly
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shift_mode, shift_type) DO UPDATE SET
                     adjusted_time = excluded.adjusted_time,
                     base_time = excluded.base_time,
                     reason = excluded.reason,
                     updated_at = excluded.updated_at,
                     announced_in_weekly = excluded.announced_in_weekly
                 """,
-                (shift_type, final_hhmm, base_time, reason, ts, 1 if announced_in_weekly else 0),
+                (mode, shift_type, final_hhmm, base_time, reason, ts, 1 if announced_in_weekly else 0),
             )
-        return self.get_shift_time_adjustments()[shift_type]
+        return self.get_shift_time_adjustments(shift_mode=mode)[shift_type]
 
-    def get_unannounced_time_adjustments(self) -> list[dict[str, Any]]:
+    def get_unannounced_time_adjustments(self, shift_mode: str | None = None) -> list[dict[str, Any]]:
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT shift_type, adjusted_time, base_time, reason, updated_at
+                SELECT shift_mode, shift_type, adjusted_time, base_time, reason, updated_at
                 FROM shift_time_adjustments
-                WHERE announced_in_weekly = 0
+                WHERE shift_mode = ? AND announced_in_weekly = 0
                 ORDER BY shift_type ASC
-                """
+                """,
+                (mode,),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def mark_time_adjustments_announced(self) -> None:
+    def mark_time_adjustments_announced(self, shift_mode: str | None = None) -> None:
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         with self._connect() as conn:
-            conn.execute("UPDATE shift_time_adjustments SET announced_in_weekly = 1")
+            conn.execute(
+                "UPDATE shift_time_adjustments SET announced_in_weekly = 1 WHERE shift_mode = ?",
+                (mode,),
+            )
 
     def compute_and_apply_shift_time_tuning(
         self,
@@ -895,13 +981,18 @@ class HabitStore:
         now: datetime.datetime | None = None,
         min_days: int = 14,
         min_samples_per_shift: int = 3,
+        shift_mode: str | None = None,
     ) -> list[dict[str, Any]]:
-        """After >= 14 days of push history, tune each shift's push time within base ± 1h
-        toward the fastest-response time slot. Returns list of newly changed adjustments.
+        """After >= 14 days of push history in the given shift_mode, tune each shift's push time
+        within base ± 1h toward the fastest-response time slot. Returns list of newly changed adjustments.
         """
         current = now.astimezone(SG_TZ) if now else now_sg()
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
         with self._connect() as conn:
-            first_row = conn.execute("SELECT MIN(date) AS first_date FROM push_log").fetchone()
+            first_row = conn.execute(
+                "SELECT MIN(date) AS first_date FROM push_log WHERE shift_mode = ?",
+                (mode,),
+            ).fetchone()
             if not first_row or not first_row["first_date"]:
                 return []
             first_date = datetime.date.fromisoformat(first_row["first_date"])
@@ -912,8 +1003,9 @@ class HabitStore:
                 """
                 SELECT shift_type, sent_at, responded_at
                 FROM push_log
-                WHERE responded_at IS NOT NULL
-                """
+                WHERE shift_mode = ? AND responded_at IS NOT NULL
+                """,
+                (mode,),
             ).fetchall()
 
         samples_by_shift: dict[str, list[tuple[int, float]]] = {}
@@ -938,7 +1030,7 @@ class HabitStore:
             except Exception:
                 continue
 
-        existing = self.get_shift_time_adjustments()
+        existing = self.get_shift_time_adjustments(shift_mode=mode)
         changed: list[dict[str, Any]] = []
 
         for st, samples in samples_by_shift.items():
@@ -971,12 +1063,17 @@ class HabitStore:
                     reason="auto_14d_fastest_slot",
                     now=current,
                     announced_in_weekly=False,
+                    shift_mode=mode,
                 )
                 changed.append(adj)
 
         return changed
 
-    def get_weekly_response_stats(self, ref_date: datetime.date | None = None) -> dict[str, Any]:
+    def get_weekly_response_stats(
+        self,
+        ref_date: datetime.date | None = None,
+        shift_mode: str | None = None,
+    ) -> dict[str, Any]:
         """Return weekly response rate and per-shift breakdown for weekly summary."""
         target = ref_date or now_sg().date()
         week_dates = self.get_week_dates(target)
@@ -984,15 +1081,26 @@ class HabitStore:
         end_str = week_dates[-1].strftime("%Y-%m-%d")
 
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT date, shift_type, sent_at, responded_at, response_action
-                FROM push_log
-                WHERE date >= ? AND date <= ?
-                ORDER BY date ASC
-                """,
-                (start_str, end_str),
-            ).fetchall()
+            if shift_mode in VALID_SHIFT_MODES:
+                rows = conn.execute(
+                    """
+                    SELECT date, shift_type, sent_at, responded_at, response_action
+                    FROM push_log
+                    WHERE date >= ? AND date <= ? AND shift_mode = ?
+                    ORDER BY date ASC
+                    """,
+                    (start_str, end_str, shift_mode),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT date, shift_type, sent_at, responded_at, response_action
+                    FROM push_log
+                    WHERE date >= ? AND date <= ?
+                    ORDER BY date ASC
+                    """,
+                    (start_str, end_str),
+                ).fetchall()
             ev_dates = {
                 r["date"]
                 for r in conn.execute(
@@ -1042,6 +1150,7 @@ class HabitStore:
         reason: str,
         base_times: dict[str, str],
         now: datetime.datetime | None = None,
+        shift_mode: str | None = None,
     ) -> dict[str, Any]:
         """Record weekly feedback reason and apply deterministic rule (no nagging, no extra pushes).
 
@@ -1054,12 +1163,13 @@ class HabitStore:
             raise ValueError(f"Invalid feedback reason: {reason}")
 
         current = now.astimezone(SG_TZ) if now else now_sg()
-        detail: dict[str, Any] = {"iso_week": iso_week, "reason": reason}
+        mode = shift_mode if shift_mode in VALID_SHIFT_MODES else self.get_shift_mode()
+        detail: dict[str, Any] = {"iso_week": iso_week, "reason": reason, "shift_mode": mode}
 
         if reason == "bad_time":
             action = "shift_time"
-            # Pick shift with lowest response rate this week, else most recent pushed shift, else 'early'
-            stats = self.get_weekly_response_stats(current.date())
+            # Pick shift with lowest response rate this week in the active mode, else default
+            stats = self.get_weekly_response_stats(current.date(), shift_mode=mode)
             by_shift = stats["by_shift"]
             target_shift = None
             if by_shift:
@@ -1071,9 +1181,9 @@ class HabitStore:
                     ),
                 )
             if not target_shift or target_shift not in base_times:
-                target_shift = next(iter(base_times.keys()), "early")
+                target_shift = "fixed" if (mode == "fixed" and "fixed" in base_times) else next(iter(base_times.keys()), "early")
             base_str = base_times[target_shift]
-            existing = self.get_shift_time_adjustments().get(target_shift)
+            existing = self.get_shift_time_adjustments(shift_mode=mode).get(target_shift)
             cur_str = existing["adjusted_time"] if existing else base_str
             base_min = _hhmm_to_minutes(base_str)
             cur_min = _hhmm_to_minutes(cur_str)
@@ -1086,6 +1196,7 @@ class HabitStore:
                 reason="weekly_feedback_bad_time",
                 now=current,
                 announced_in_weekly=True,
+                shift_mode=mode,
             )
             detail["shift_type"] = target_shift
             detail["new_time"] = adj["adjusted_time"]

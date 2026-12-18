@@ -9,9 +9,13 @@ if BOT_DIR not in sys.path:
 
 from habit_store import SG_TZ, HabitStore
 from shift_schedule import (
+    DEFAULT_FIXED_PUSH_TIME,
     DEFAULT_PUSH_TIME_BY_SHIFT,
     VALID_SHIFTS,
     build_daily_card_text,
+    get_fixed_push_time,
+    get_next_push_info,
+    get_push_time_str,
     is_mainline_stale,
     load_mainline,
     load_shift_config,
@@ -217,3 +221,122 @@ def test_mainline_save_touch_and_14_day_stale_fallback(tmp_path):
     assert touched is not None
     assert is_mainline_stale(touched, now=t15) is False
     assert "AWS SAA 第 10 节" in build_daily_card_text("early", touched, now=t15)
+
+
+def test_fixed_mode_weekdays_and_weekend_rest_and_env_time(tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED_PUSH_TIME", raising=False)
+    db_path = str(tmp_path / "habit.db")
+    store = HabitStore(db_path)
+    assert store.get_shift_mode() == "rotating"
+
+    store.set_shift_mode("fixed")
+    # Persisted across restart (new HabitStore instance)
+    store_reloaded = HabitStore(db_path)
+    assert store_reloaded.get_shift_mode() == "fixed"
+
+    # 2026-12-18 is Friday (weekday=4) -> fixed, default 07:30
+    assert resolve_shift_for_date("2026-12-18", store_reloaded) == "fixed"
+    assert get_fixed_push_time() == DEFAULT_FIXED_PUSH_TIME == "07:30"
+    assert get_push_time_str("fixed", store=store_reloaded) == "07:30"
+
+    ok_before, shift_b, reason_b = should_send_daily_push(
+        store_reloaded, now=datetime.datetime(2026, 12, 18, 7, 29, tzinfo=SG_TZ)
+    )
+    assert (ok_before, shift_b, reason_b) == (False, "fixed", "before_target")
+
+    ok_at, shift_a, reason_a = should_send_daily_push(
+        store_reloaded, now=datetime.datetime(2026, 12, 18, 7, 30, tzinfo=SG_TZ)
+    )
+    assert (ok_at, shift_a, reason_a) == (True, "fixed", "ready")
+
+    # Custom FIXED_PUSH_TIME env var
+    monkeypatch.setenv("FIXED_PUSH_TIME", "08:15")
+    assert get_fixed_push_time() == "08:15"
+    assert get_push_time_str("fixed", store=store_reloaded) == "08:15"
+
+    # 2026-12-19 Saturday (weekday=5) & 2026-12-20 Sunday (weekday=6) -> rest at 10:00
+    assert resolve_shift_for_date("2026-12-19", store_reloaded) == "rest"
+    assert resolve_shift_for_date("2026-12-20", store_reloaded) == "rest"
+    ok_sat_early, shift_s1, reason_s1 = should_send_daily_push(
+        store_reloaded, now=datetime.datetime(2026, 12, 19, 8, 30, tzinfo=SG_TZ)
+    )
+    assert (ok_sat_early, shift_s1, reason_s1) == (False, "rest", "before_target")
+    ok_sat_at, shift_s2, reason_s2 = should_send_daily_push(
+        store_reloaded, now=datetime.datetime(2026, 12, 19, 10, 0, tzinfo=SG_TZ)
+    )
+    assert (ok_sat_at, shift_s2, reason_s2) == (True, "rest", "ready")
+
+
+def test_switch_mode_same_day_no_duplicate_push_and_unpushed_uses_new_mode(tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED_PUSH_TIME", raising=False)
+    store = HabitStore(str(tmp_path / "habit.db"))
+    cfg = {
+        "push_time_by_shift": {"early": "06:30", "late": "16:00", "rest": "10:00"},
+        "default_shift": "rest",
+        "dates": {"2026-12-18": "early", "2026-12-21": "late"},
+    }
+
+    # Case A: Already pushed today under rotating (early 06:30) -> switch to fixed -> NO duplicate push
+    store.record_push_sent("2026-12-18", "early", now=datetime.datetime(2026, 12, 18, 6, 30, tzinfo=SG_TZ))
+    store.set_shift_mode("fixed")
+    ok, shift, reason = should_send_daily_push(
+        store, now=datetime.datetime(2026, 12, 18, 7, 30, tzinfo=SG_TZ), config=cfg
+    )
+    assert (ok, shift, reason) == (False, "fixed", "already_pushed")
+    info = get_next_push_info(store, now=datetime.datetime(2026, 12, 18, 7, 30, tzinfo=SG_TZ), config=cfg)
+    assert info["today_pushed"] is True
+    assert info["next_date"] == "2026-12-19"
+    assert info["next_shift"] == "rest"
+    assert info["next_time"] == "10:00"
+
+    # Case B: Not pushed yet on Monday 2026-12-21 -> starts in rotating (late 16:00), switch to fixed at 07:45 -> ready immediately
+    store.set_shift_mode("rotating")
+    now_mon = datetime.datetime(2026, 12, 21, 7, 45, tzinfo=SG_TZ)
+    assert should_send_daily_push(store, now=now_mon, config=cfg) == (False, "late", "before_target")
+    store.set_shift_mode("fixed")
+    assert should_send_daily_push(store, now=now_mon, config=cfg) == (True, "fixed", "ready")
+
+
+def test_manual_override_priority_in_both_modes_and_expires_next_day(tmp_path, monkeypatch):
+    monkeypatch.delenv("FIXED_PUSH_TIME", raising=False)
+    store = HabitStore(str(tmp_path / "habit.db"))
+    cfg = {
+        "push_time_by_shift": {"early": "06:30", "late": "16:00", "rest": "10:00"},
+        "default_shift": "early",
+        "dates": {"2026-12-23": "early", "2026-12-24": "early"},
+    }
+
+    # Fixed mode: 2026-12-23 (Wed holiday) overridden with /shift rest -> rest today, fixed tomorrow (2026-12-24 Thu)
+    store.set_shift_mode("fixed")
+    store.set_shift_override("2026-12-23", "rest")
+    assert resolve_shift_for_date("2026-12-23", store, cfg) == "rest"
+    assert should_send_daily_push(
+        store, now=datetime.datetime(2026, 12, 23, 8, 0, tzinfo=SG_TZ), config=cfg
+    ) == (False, "rest", "before_target")
+    assert should_send_daily_push(
+        store, now=datetime.datetime(2026, 12, 23, 10, 0, tzinfo=SG_TZ), config=cfg
+    ) == (True, "rest", "ready")
+    # Next day (2026-12-24 Thu): override expired -> back to fixed 07:30
+    assert resolve_shift_for_date("2026-12-24", store, cfg) == "fixed"
+    assert should_send_daily_push(
+        store, now=datetime.datetime(2026, 12, 24, 7, 30, tzinfo=SG_TZ), config=cfg
+    ) == (True, "fixed", "ready")
+
+    # Rotating mode: same override priority and next-day expiration
+    store.set_shift_mode("rotating")
+    assert resolve_shift_for_date("2026-12-23", store, cfg) == "rest"
+    assert resolve_shift_for_date("2026-12-24", store, cfg) == "early"
+
+
+def test_switch_mode_preserves_anti_ignore_cadence_state(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    store.set_cadence_mode("alternate")
+    store.set_shift_mode("fixed")
+    assert store.get_cadence_state()["mode"] == "alternate"
+
+    store.set_cadence_mode("paused")
+    store.set_shift_mode("rotating")
+    assert store.get_cadence_state()["mode"] == "paused"
+    info = get_next_push_info(store, now=datetime.datetime(2026, 12, 18, 9, 0, tzinfo=SG_TZ))
+    assert info["status"] == "paused"
+    assert info["next_date"] is None

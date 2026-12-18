@@ -8,11 +8,20 @@ import logging
 import os
 from typing import Any
 
-from habit_store import ALTERNATE_WEEKDAYS, BOT_DIR, SG_TZ, HabitStore, now_sg
+from habit_store import (
+    ALTERNATE_WEEKDAYS,
+    BOT_DIR,
+    DEFAULT_SHIFT_MODE,
+    SG_TZ,
+    VALID_SHIFT_MODES,
+    HabitStore,
+    now_sg,
+)
 
 logger = logging.getLogger(__name__)
 
 VALID_SHIFTS = ("early", "late", "rest")
+FIXED_SHIFT = "fixed"
 
 # Backward compatibility for legacy configs/DB rows that still contain "night"
 SHIFT_ALIASES: dict[str, str] = {
@@ -23,6 +32,12 @@ SHIFT_LABELS: dict[str, str] = {
     "early": "早班版",
     "late": "晚班版",
     "rest": "休息版",
+    "fixed": "工作日版",
+}
+
+SHIFT_MODE_LABELS: dict[str, str] = {
+    "rotating": "轮班模式",
+    "fixed": "固定班制",
 }
 
 DEFAULT_PUSH_TIME_BY_SHIFT: dict[str, str] = {
@@ -30,19 +45,67 @@ DEFAULT_PUSH_TIME_BY_SHIFT: dict[str, str] = {
     "late": "16:00",
     "rest": "10:00",
 }
+DEFAULT_FIXED_PUSH_TIME = "07:30"
 
 DEFAULT_SHIFT = "rest"
 DEFAULT_SCHEDULE_PATH = os.path.join(BOT_DIR, "shift_schedule.json")
 DEFAULT_MAINLINE_PATH = os.path.join(BOT_DIR, "mainline.json")
 
 
-def normalize_shift(shift_type: str | None) -> str | None:
+def _validate_hhmm(raw: str | None) -> str | None:
+    """Validate HH:MM string (00:00..23:59) and return normalized HH:MM or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if ":" not in cleaned:
+        return None
+    parts = cleaned.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def get_fixed_push_time(config: dict[str, Any] | None = None) -> str:
+    """Resolve fixed-mode weekday push time: env FIXED_PUSH_TIME > config['fixed_push_time'] > '07:30'."""
+    env_val = _validate_hhmm(os.getenv("FIXED_PUSH_TIME", ""))
+    if env_val:
+        return env_val
+    if config is not None:
+        cfg_val = _validate_hhmm(config.get("fixed_push_time"))
+        if cfg_val:
+            return cfg_val
+    return DEFAULT_FIXED_PUSH_TIME
+
+
+def get_base_push_times(config: dict[str, Any] | None = None) -> dict[str, str]:
+    """Return base push times for all shift types including fixed-mode weekday ('fixed')."""
+    cfg = config if config is not None else load_shift_config()
+    times = dict(DEFAULT_PUSH_TIME_BY_SHIFT)
+    raw_times = cfg.get("push_time_by_shift")
+    if isinstance(raw_times, dict):
+        for k in VALID_SHIFTS:
+            valid = _validate_hhmm(raw_times.get(k))
+            if valid:
+                times[k] = valid
+    times[FIXED_SHIFT] = get_fixed_push_time(cfg)
+    return times
+
+
+def normalize_shift(shift_type: str | None, allow_fixed: bool = False) -> str | None:
     """Normalize shift type, mapping legacy 'night' alias to 'late'."""
     if not isinstance(shift_type, str):
         return None
     cleaned = shift_type.strip().lower()
     if cleaned in VALID_SHIFTS:
         return cleaned
+    if allow_fixed and cleaned == FIXED_SHIFT:
+        return FIXED_SHIFT
     return SHIFT_ALIASES.get(cleaned)
 
 
@@ -173,10 +236,21 @@ def resolve_shift_for_date(
     store: HabitStore,
     config: dict[str, Any] | None = None,
 ) -> str:
-    """Resolve shift for date_str. Priority: shift_overrides > dates config > default_shift."""
-    override = normalize_shift(store.get_shift_override(date_str))
+    """Resolve shift for date_str.
+
+    Priority (both modes):
+    1. Same-day manual override in shift_overrides (/shift early|late|rest) — expires next day.
+    2. If shift_mode == 'fixed': Sat/Sun -> 'rest', Mon..Fri -> 'fixed'.
+    3. If shift_mode == 'rotating': dates config > default_shift.
+    """
+    override = normalize_shift(store.get_shift_override(date_str), allow_fixed=True)
     if override:
         return override
+
+    mode = store.get_shift_mode()
+    if mode == "fixed":
+        d = datetime.date.fromisoformat(date_str)
+        return "rest" if d.weekday() >= 5 else FIXED_SHIFT
 
     cfg = config if config is not None else load_shift_config()
     date_shift = normalize_shift((cfg.get("dates") or {}).get(date_str))
@@ -191,16 +265,105 @@ def get_push_time_str(
     shift_type: str,
     config: dict[str, Any] | None = None,
     store: HabitStore | None = None,
+    shift_mode: str | None = None,
 ) -> str:
-    """Get HH:MM push time for the given shift type (applying any auto-tuned adjustment in habit.db)."""
-    norm = normalize_shift(shift_type) or DEFAULT_SHIFT
+    """Get HH:MM push time for the given shift type (applying any per-mode auto-tuned adjustment in habit.db)."""
+    norm = normalize_shift(shift_type, allow_fixed=True) or DEFAULT_SHIFT
+    mode = (
+        shift_mode
+        if shift_mode in VALID_SHIFT_MODES
+        else (store.get_shift_mode() if store is not None else DEFAULT_SHIFT_MODE)
+    )
     if store is not None:
-        adj = store.get_shift_time_adjustments().get(norm)
+        adj = store.get_shift_time_adjustments(shift_mode=mode).get(norm)
         if adj and adj.get("adjusted_time"):
             return adj["adjusted_time"]
+    if norm == FIXED_SHIFT:
+        return get_fixed_push_time(config)
     cfg = config if config is not None else load_shift_config()
     times = cfg.get("push_time_by_shift") or DEFAULT_PUSH_TIME_BY_SHIFT
     return times.get(norm, DEFAULT_PUSH_TIME_BY_SHIFT.get(norm, "10:00"))
+
+
+def get_next_push_info(
+    store: HabitStore,
+    now: datetime.datetime | None = None,
+    config: dict[str, Any] | None = None,
+    window_hours: int = 4,
+) -> dict[str, Any]:
+    """Compute current shift mode and next scheduled push (date, shift_type, HH:MM, status)."""
+    current = now.astimezone(SG_TZ) if now is not None else now_sg()
+    today_str = current.strftime("%Y-%m-%d")
+    cfg = config if config is not None else load_shift_config()
+    mode = store.get_shift_mode()
+    cadence = store.get_cadence_state()
+    cadence_mode = cadence["mode"]
+    today_pushed = store.has_pushed_today(today_str)
+
+    if cadence_mode == "paused":
+        return {
+            "mode": mode,
+            "cadence_mode": cadence_mode,
+            "today_pushed": today_pushed,
+            "next_date": None,
+            "next_shift": None,
+            "next_time": None,
+            "status": "paused",
+        }
+
+    # Check today first
+    should_send, today_shift, reason = should_send_daily_push(
+        store, now=current, config=cfg, window_hours=window_hours
+    )
+    today_time = get_push_time_str(today_shift, cfg, store=store, shift_mode=mode)
+    if should_send:
+        return {
+            "mode": mode,
+            "cadence_mode": cadence_mode,
+            "today_pushed": False,
+            "next_date": today_str,
+            "next_shift": today_shift,
+            "next_time": today_time,
+            "status": "ready_now",
+        }
+    if reason == "before_target":
+        return {
+            "mode": mode,
+            "cadence_mode": cadence_mode,
+            "today_pushed": False,
+            "next_date": today_str,
+            "next_shift": today_shift,
+            "next_time": today_time,
+            "status": "scheduled_today",
+        }
+
+    # Otherwise find the next eligible future date (1..7 days ahead)
+    for offset in range(1, 8):
+        d = current.date() + datetime.timedelta(days=offset)
+        if cadence_mode == "alternate" and d.weekday() not in ALTERNATE_WEEKDAYS:
+            continue
+        ds = d.strftime("%Y-%m-%d")
+        st = resolve_shift_for_date(ds, store, cfg)
+        tm = get_push_time_str(st, cfg, store=store, shift_mode=mode)
+        return {
+            "mode": mode,
+            "cadence_mode": cadence_mode,
+            "today_pushed": today_pushed,
+            "next_date": ds,
+            "next_shift": st,
+            "next_time": tm,
+            "status": "scheduled_future",
+        }
+
+    return {
+        "mode": mode,
+        "cadence_mode": cadence_mode,
+        "today_pushed": today_pushed,
+        "next_date": None,
+        "next_shift": None,
+        "next_time": None,
+        "status": "paused",
+    }
 
 
 def parse_target_datetime(date_str: str, time_str: str) -> datetime.datetime:
@@ -259,7 +422,7 @@ def build_daily_card_text(
     now: datetime.datetime | None = None,
 ) -> str:
     """Build the v2 single daily habit card message (content-first, no task-name nagging)."""
-    norm_shift = normalize_shift(shift_type) or DEFAULT_SHIFT
+    norm_shift = normalize_shift(shift_type, allow_fixed=True) or DEFAULT_SHIFT
     label = SHIFT_LABELS.get(norm_shift, SHIFT_LABELS[DEFAULT_SHIFT])
     if is_mainline_stale(mainline, now=now, max_age_days=14):
         mainline_line = "1. 主线 5 分钟：打开课程，继续下一节"

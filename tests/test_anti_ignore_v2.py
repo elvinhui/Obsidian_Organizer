@@ -126,3 +126,69 @@ def test_weekly_feedback_rules_and_persistence(tmp_path):
     res4 = store.apply_weekly_feedback("2027-W02", "useless_content", base_times, now=now)
     assert res4["action"] == "reduce_cadence"
     assert store.get_cadence_state()["mode"] == "alternate"
+
+
+def test_shift_time_tuning_isolated_between_rotating_and_fixed_modes(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    base_times = {"early": "06:30", "late": "16:00", "rest": "10:00", "fixed": "07:30"}
+
+    # Seed rotating mode 'rest' responses around 10:45 starting 2026-12-01
+    store.set_shift_mode("rotating")
+    for i in range(4):
+        d = datetime.date(2026, 12, 1) + datetime.timedelta(days=i)
+        ds = d.strftime("%Y-%m-%d")
+        store.record_push_sent(ds, "rest", now=datetime.datetime(d.year, d.month, d.day, 10, 0, tzinfo=SG_TZ))
+        store.record_habit(ds, "mainline", "done", now=datetime.datetime(d.year, d.month, d.day, 10, 45, tzinfo=SG_TZ))
+
+    # Tune rotating mode on day 14 -> rotating 'rest' becomes 10:45
+    changed_rot = store.compute_and_apply_shift_time_tuning(
+        base_times, now=datetime.datetime(2026, 12, 15, 16, 0, tzinfo=SG_TZ), shift_mode="rotating"
+    )
+    assert {c["shift_type"]: c["adjusted_time"] for c in changed_rot} == {"rest": "10:45"}
+
+    # Switch to fixed mode -> rotating tuning MUST NOT pollute fixed mode's 'rest' or 'fixed'
+    store.set_shift_mode("fixed")
+    assert store.get_shift_time_adjustments(shift_mode="fixed") == {}
+    assert get_push_time_str("rest", store=store) == "10:00"
+    assert get_push_time_str("fixed", store=store) == "07:30"
+
+    # Fixed mode has no 14-day history yet -> tuning returns []
+    changed_fix_early = store.compute_and_apply_shift_time_tuning(
+        base_times, now=datetime.datetime(2026, 12, 15, 16, 0, tzinfo=SG_TZ), shift_mode="fixed"
+    )
+    assert changed_fix_early == []
+
+    # Switch back to rotating -> rotating 'rest' adjustment 10:45 is preserved intact
+    store.set_shift_mode("rotating")
+    assert get_push_time_str("rest", store=store) == "10:45"
+
+
+def test_legacy_shift_time_adjustments_migration(tmp_path):
+    import sqlite3
+
+    db_path = str(tmp_path / "legacy_habit.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE push_log (
+                date TEXT PRIMARY KEY,
+                shift_type TEXT NOT NULL,
+                sent_at TEXT NOT NULL
+            );
+            CREATE TABLE shift_time_adjustments (
+                shift_type TEXT PRIMARY KEY,
+                adjusted_time TEXT NOT NULL,
+                base_time TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                announced_in_weekly INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO shift_time_adjustments
+            VALUES ('early', '07:00', '06:30', 'legacy', '2026-12-01T00:00:00+08:00', 1);
+            """
+        )
+
+    store = HabitStore(db_path)
+    rot_adj = store.get_shift_time_adjustments(shift_mode="rotating")
+    assert rot_adj["early"]["adjusted_time"] == "07:00"
+    assert store.get_shift_time_adjustments(shift_mode="fixed") == {}

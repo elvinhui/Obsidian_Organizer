@@ -48,8 +48,13 @@ from habit_store import (
 )
 from shift_schedule import (
     SHIFT_LABELS,
+    SHIFT_MODE_LABELS,
+    VALID_SHIFT_MODES,
     VALID_SHIFTS,
     build_daily_card_text,
+    get_base_push_times,
+    get_fixed_push_time,
+    get_next_push_info,
     get_push_time_str,
     load_mainline,
     load_shift_config,
@@ -748,7 +753,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"⚡ **微习惯系统已激活（v2 精简版）**\n"
         f"ℹ️ **你的 Chat ID**：`{chat_id}`\n\n"
         f"每天按你的班次推一次，发送 /today 可随时查看和打卡。\n"
-        f"常用命令：/today 今日卡片 · /shift 切换班次 · /habits 今日状态 · /week 本周统计。\n\n"
+        f"常用命令：/today 今日卡片 · /shift 覆盖今日班次 · /shiftmode 切换班制 · /habits 今日状态 · /week 本周统计。\n\n"
         f"发送文字、链接、语音或文档，我会自动帮你分类并写入到 Inbox 中。",
         parse_mode="Markdown"
     )
@@ -967,9 +972,10 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not context.args or context.args[0].strip().lower() not in VALID_SHIFTS:
         current_shift = resolve_shift_for_date(today_str, habit_store, cfg)
         push_time = get_push_time_str(current_shift, cfg, store=habit_store)
+        current_label = SHIFT_LABELS.get(current_shift, current_shift)
         await update.message.reply_text(
-            f"当前今日班次：{current_shift}（{SHIFT_LABELS[current_shift]}，推送时间 {push_time}）\n"
-            f"用法：/shift early|late|rest"
+            f"当前今日班次：{current_shift}（{current_label}，推送时间 {push_time}）\n"
+            f"用法：/shift early|late|rest（仅覆盖今天，次日自动恢复）"
         )
         return
 
@@ -1004,6 +1010,73 @@ async def shift_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(
             f"✅ 今日班次已更新为 {new_shift}（{SHIFT_LABELS[new_shift]}），今日将于 {new_time} 推送。"
         )
+
+
+def _format_next_push_line(info: dict) -> str:
+    """Format human-readable next push time line from get_next_push_info()."""
+    if info["status"] == "paused":
+        return "下一次推送：当前已暂停（发 /daily 可恢复）"
+    next_shift = info.get("next_shift") or "rest"
+    label = SHIFT_LABELS.get(next_shift, next_shift)
+    if info["status"] == "ready_now":
+        return f"下一次推送：{info['next_date']} {info['next_time']}（{label}，将在下次轮询立即推送）"
+    return f"下一次推送：{info['next_date']} {info['next_time']}（{label}）"
+
+
+@require_authorized
+async def shiftmode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """View or switch shift mode: /shiftmode [rotating|fixed]."""
+    now = now_sg()
+    cfg = load_shift_config()
+
+    if not context.args:
+        info = get_next_push_info(habit_store, now=now, config=cfg)
+        mode = info["mode"]
+        mode_label = SHIFT_MODE_LABELS.get(mode, mode)
+        fixed_time = get_fixed_push_time(cfg)
+        desc = (
+            "early 06:30 / late 16:00 / rest 10:00"
+            if mode == "rotating"
+            else f"周一至五 {fixed_time}（09:00–18:00 上班） / 周六日 rest 10:00"
+        )
+        lines = [
+            f"当前班制：{mode}（{mode_label}）",
+            f"规则：{desc}",
+            _format_next_push_line(info),
+        ]
+        if info["cadence_mode"] == "alternate":
+            lines.append("推送节奏：隔天推（周一/三/五）")
+        lines.append("用法：/shiftmode rotating|fixed（法定假日可用 /shift rest 覆盖当天）")
+        await update.message.reply_text("\n".join(lines))
+        return
+
+    new_mode = context.args[0].strip().lower()
+    if new_mode not in VALID_SHIFT_MODES:
+        await update.message.reply_text("用法：/shiftmode rotating|fixed（不带参数查看当前模式与下次推送时间）")
+        return
+
+    habit_store.set_shift_mode(new_mode, now=now)
+    info = get_next_push_info(habit_store, now=now, config=cfg)
+    mode_label = SHIFT_MODE_LABELS.get(new_mode, new_mode)
+    next_line = _format_next_push_line(info)
+
+    if info["today_pushed"]:
+        await update.message.reply_text(
+            f"✅ 班制已切换为 {new_mode}（{mode_label}）。今日推送已发送过，不再补推。\n{next_line}"
+        )
+        return
+
+    if info["status"] == "paused":
+        await update.message.reply_text(
+            f"✅ 班制已切换为 {new_mode}（{mode_label}）。\n"
+            f"当前推送仍处于暂停状态（切模式不重置暂停），发 /daily 可恢复。"
+        )
+        return
+
+    cadence_note = "\n（当前仍保持隔天推：周一/三/五）" if info["cadence_mode"] == "alternate" else ""
+    await update.message.reply_text(
+        f"✅ 班制已切换为 {new_mode}（{mode_label}），立即生效。\n{next_line}{cadence_note}"
+    )
 
 
 @require_authorized
@@ -2050,11 +2123,12 @@ async def weekly_feedback_handler(update: Update, context: ContextTypes.DEFAULT_
         return
     _, iso_week, reason = parts
     cfg = load_shift_config()
+    base_times = get_base_push_times(cfg)
     try:
         res = habit_store.apply_weekly_feedback(
             iso_week=iso_week,
             reason=reason,
-            base_times=cfg["push_time_by_shift"],
+            base_times=base_times,
             now=now_sg(),
         )
     except ValueError:
@@ -2105,8 +2179,9 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     now = now_sg()
 
     cfg = load_shift_config()
-    # Anti-ignore v2: after >=14 days, auto-tune each shift push time within base ±1h
-    habit_store.compute_and_apply_shift_time_tuning(cfg["push_time_by_shift"], now=now)
+    base_times = get_base_push_times(cfg)
+    # Anti-ignore v2: after >=14 days in the active shift mode, auto-tune each shift push time within base ±1h
+    habit_store.compute_and_apply_shift_time_tuning(base_times, now=now)
     unannounced_adj = habit_store.get_unannounced_time_adjustments()
 
     filename, synced = await asyncio.to_thread(sync_weekly_habit_report, now.date())
@@ -2116,9 +2191,9 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     resp_stats = habit_store.get_weekly_response_stats(now.date())
     cadence = habit_store.evaluate_cadence(now=now)
 
-    shift_short = {"early": "早班", "late": "晚班", "rest": "休息"}
+    shift_short = {"early": "早班", "late": "晚班", "rest": "休息", "fixed": "工作日"}
     shift_parts = []
-    for st_key in ("early", "late", "rest"):
+    for st_key in ("early", "late", "rest", "fixed"):
         if st_key in resp_stats["by_shift"]:
             info = resp_stats["by_shift"][st_key]
             shift_parts.append(f"{shift_short[st_key]} {info['responded']}/{info['pushed']}")
@@ -2779,6 +2854,7 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("debug_paths", debug_paths))
     application.add_handler(CommandHandler("today", today_command))
     application.add_handler(CommandHandler("shift", shift_command))
+    application.add_handler(CommandHandler("shiftmode", shiftmode_command))
     application.add_handler(CommandHandler("week", week_command))
     application.add_handler(CommandHandler("mainline", mainline_command))
     application.add_handler(CommandHandler("daily", daily_command))
@@ -2813,6 +2889,14 @@ def main() -> None:
         logger.info(format_startup_config_summary(resolve_bot_username=True))
     except Exception as e:
         logger.debug(f"Startup config summary skipped: {e}")
+
+    try:
+        cur_shift_mode = habit_store.get_shift_mode()
+        logger.info(
+            f"🗓️ Shift config | mode={cur_shift_mode} | FIXED_PUSH_TIME={get_fixed_push_time()} | cadence={habit_store.get_cadence_state()['mode']}"
+        )
+    except Exception as e:
+        logger.warning(f"Shift config summary failed: {e}")
 
     # Start background HTTP server for mobile screen time agent (bind 127.0.0.1 by default behind HTTPS reverse proxy)
     def start_http_server():
