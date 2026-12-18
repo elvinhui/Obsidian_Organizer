@@ -610,3 +610,16 @@ Clicking the `💭 出道题考我` (`card:quiz:`) inline button caused the bot 
 1. **Local SQLite Index (`oq_index` in `habit.db`)**: Added `oq_index(filename, filepath, source_cards, status, mtime, updated_at)` and `sync_oq_index()` which skips `open()` for all unchanged files (`mtime` match), plus background warm-up on bot startup. Clicking `card:quiz:` queries SQLite and reads only the single matched file.
 2. **Strict 5-Second Timeout**: Wrapped `card:quiz:` resolution in `asyncio.wait_for(..., timeout=5.0)` with an immediate fallback prompt on timeout.
 3. **Linked-Only + On-the-Fly Generation**: `pick_question_for_card()` ignores unlinked legacy questions; when no question is linked to the clicked card, `create_question_for_card()` generates a contextual question with source excerpt, writes it to `03 资产库_Areas/开放性思考/`, updates `oq_index`, and sets `answering_oq` so a voice or text reply archives directly.
+
+---
+
+## 31. Playwright `domcontentloaded` Timeout on `douyin.com` from Singapore Lightsail
+
+### 🔴 Symptom
+Running `lightsail_bot/feed_sampler.py` on AWS Lightsail (`ap-southeast-1`) threw `playwright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded` when navigating to `https://www.douyin.com/?recommend=1` with `wait_until="domcontentloaded"`.
+
+### 🔍 Root Cause
+On overseas/Singapore VPS nodes, Douyin's mainland analytics and secondary scripts frequently delay or stall the `DOMContentLoaded` event beyond 30 seconds even though the initial document response and feed API calls have already started.
+
+### 🟩 Verified Solution
+Use `wait_until="commit"` with a 45s timeout (matching `algo_tamer.py`), then poll for intercepted `/aweme/v1/web/tab/feed` responses and captcha/login gates in short 1-second increments so the page never stalls on slow third-party scripts.
