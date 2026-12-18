@@ -296,7 +296,19 @@ async def tame_algorithm_inner(auth_file="douyin_auth.json"):
         logger.info(summary)
         send_telegram_message(summary)
 
+def is_algo_tamer_enabled() -> bool:
+    """Return True only when ENABLE_ALGO_TAMER is explicitly enabled (default: false for baseline week)."""
+    load_dotenv()
+    if os.getenv("ENABLE_ALGO_TAMER") is None:
+        load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    raw = os.getenv("ENABLE_ALGO_TAMER", "false").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 async def tame_algorithm(auth_file="douyin_auth.json"):
+    if not is_algo_tamer_enabled():
+        logger.info("⏸️ ENABLE_ALGO_TAMER=false（基线周关闭洗白），跳过本次运行。")
+        return
     try:
         await tame_algorithm_inner(auth_file)
     except Exception as e:

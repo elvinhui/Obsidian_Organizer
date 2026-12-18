@@ -64,6 +64,7 @@ from shift_schedule import (
     touch_mainline,
 )
 from screentime_store import CATEGORY_LABELS, ScreenTimeStore
+from feed_sampler import FeedSampleStore, run_feed_sample
 
 # Load environment variables
 load_dotenv()
@@ -2219,6 +2220,11 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
             f"• 屏幕时间：日均 {ScreenTimeStore.fmt_hm(st_summary['avg_daily_minutes'])} · "
             f"分心 {st_summary['distraction_pct']}% · Top: {top_app}{st_sync_tag}"
         )
+    try:
+        feed_line = FeedSampleStore().format_weekly_summary_line(now.date())
+        lines.append(feed_line)
+    except Exception as e:
+        logger.warning(f"Failed to format weekly feed summary line: {e}")
     if cadence["mode"] == "paused":
         lines.append("• 推送状态：习惯推送已暂停（/today 仍可手动使用，发 /daily 恢复）")
     elif cadence["mode"] == "alternate":
@@ -2956,6 +2962,22 @@ def main() -> None:
             name="weekly_summary_push",
         )
         logger.info(f"Scheduled weekly_summary_push on Sunday at {w_hour:02d}:{w_min:02d} Asia/Singapore.")
+
+        # Douyin recommendation feed measurement: Wednesday & Saturday 21:00 Asia/Singapore (independent of ENABLE_ALGO_TAMER)
+        async def feed_sampler_job(context: ContextTypes.DEFAULT_TYPE):
+            logger.info("Running scheduled Douyin feed_sampler (Wed/Sat 21:00)...")
+            try:
+                await run_feed_sample()
+            except Exception as e:
+                logger.error(f"Scheduled feed_sampler failed: {e}")
+
+        application.job_queue.run_daily(
+            feed_sampler_job,
+            time=datetime.time(hour=21, minute=0, tzinfo=SG_TZ),
+            days=(3, 6),
+            name="douyin_feed_sampler",
+        )
+        logger.info("Scheduled douyin_feed_sampler on Wed & Sat at 21:00 Asia/Singapore.")
 
         # Optional v1 daily pushes (default OFF in v2; manual /brief /oq /audit always remain available)
         if _env_flag("PUSH_MORNING_BRIEF", default=False):
