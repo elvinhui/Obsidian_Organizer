@@ -275,3 +275,69 @@ def test_invisible_nocaptcha_iframe_does_not_trigger():
     result = asyncio.run(feed_sampler._detect_captcha_or_login_block(FakeNoCaptchaPage(), collected_count=5))
     assert result is None
     assert any("querySelectorAll" in s for s in seen_scripts)
+
+
+def test_json_sync_upsert_overwrites_same_day_and_preserves_other_dates(tmp_path):
+    db_path = str(tmp_path / "habit.db")
+    store = FeedSampleStore(db_path)
+
+    # Seed another date (2026-12-15) that MUST remain untouched
+    other_day_items = [
+        {"title": "other_fin", "author": "a0", "tags": ["理财"], "category": "finance", "source": "rule"},
+        {"title": "other_hist", "author": "a1", "tags": ["历史"], "category": "history", "source": "rule"},
+    ]
+    store.save_sample("2026-12-15", other_day_items)
+
+    # Export Day 1 JSON for 2026-12-18 (initial sample)
+    json_path_1 = str(tmp_path / "sample_1.json")
+    exported_1 = feed_sampler.export_sample_json(
+        "2026-12-18",
+        [
+            {"title": "热舞带货", "author": "b1", "tags": ["带货"], "category": "distraction", "source": "rule"},
+            {"title": "复利定投", "author": "b2", "tags": ["理财"], "category": "finance", "source": "rule"},
+        ],
+        json_path_1,
+    )
+    # Verify export JSON schema: sample_date + title/author/tags/category/subcategory/source
+    assert exported_1["sample_date"] == "2026-12-18"
+    assert exported_1["items"][0]["category"] == "distraction"
+    assert exported_1["items"][0]["subcategory"] == ""
+    assert exported_1["items"][1]["category"] == "target"
+    assert exported_1["items"][1]["subcategory"] == "finance"
+    assert set(exported_1["items"][1].keys()) == {"title", "author", "tags", "category", "subcategory", "source"}
+
+    res1 = feed_sampler.import_sample_json(json_path_1, db_path=db_path)
+    assert res1["ok"] is True
+    assert store.get_sample("2026-12-18")["distraction_count"] == 1
+    assert store.get_sample("2026-12-18")["finance_count"] == 1
+
+    # Export updated JSON for the SAME date 2026-12-18 -> overwrites 2026-12-18 ONLY
+    json_path_2 = str(tmp_path / "sample_2.json")
+    feed_sampler.export_sample_json(
+        "2026-12-18",
+        [
+            {"title": "AI大模型演进", "author": "c1", "tags": ["AI史"], "category": "ai_history", "source": "rule"},
+            {"title": "思维模型", "author": "c2", "tags": ["认知"], "category": "cognition", "source": "gemini"},
+            {"title": "", "author": "", "tags": [], "category": "unknown", "source": "unknown"},
+        ],
+        json_path_2,
+    )
+    res2 = feed_sampler.import_sample_json(json_path_2, db_path=db_path)
+    assert res2["ok"] is True
+
+    # 2026-12-18 was overwritten cleanly
+    row_today = store.get_sample("2026-12-18")
+    assert row_today["total_count"] == 3
+    assert row_today["valid_count"] == 2
+    assert row_today["unknown_count"] == 1
+    assert row_today["ai_history_count"] == 1
+    assert row_today["cognition_count"] == 1
+    assert row_today["distraction_count"] == 0
+    assert row_today["finance_count"] == 0
+
+    # 2026-12-15 was NOT touched or overwritten
+    row_other = store.get_sample("2026-12-15")
+    assert row_other is not None
+    assert row_other["total_count"] == 2
+    assert row_other["finance_count"] == 1
+    assert row_other["history_count"] == 1

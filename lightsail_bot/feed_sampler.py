@@ -17,6 +17,7 @@ Persists daily snapshots in SQLite `feed_samples` table (same-day re-sampling ov
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import datetime
 import json
@@ -24,7 +25,9 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import sys
+import tempfile
 from typing import Any
 
 import requests
@@ -534,14 +537,93 @@ def classify_feed_items(
     return classified
 
 
+def _resolve_effective_category(item: dict[str, Any]) -> str:
+    """Resolve effective 9-way category from item supporting both legacy and {category, subcategory} schema."""
+    cat = str(item.get("category") or "").strip().lower()
+    sub = str(item.get("subcategory") or "").strip().lower()
+    if cat == "target" and sub in TARGET_CATEGORIES:
+        return sub
+    if cat in ALL_CATEGORIES:
+        return cat
+    if sub in TARGET_CATEGORIES:
+        return sub
+    return "unknown"
+
+
+def to_export_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert classified item into export JSON schema: {title, author, tags, category, subcategory, source}."""
+    eff = _resolve_effective_category(item)
+    if eff in TARGET_CATEGORIES:
+        top_cat = "target"
+        sub_cat = eff
+    else:
+        top_cat = eff
+        sub_cat = ""
+    return {
+        "title": str(item.get("title") or "").strip(),
+        "author": str(item.get("author") or "").strip(),
+        "tags": [str(t).strip() for t in (item.get("tags") or []) if str(t).strip()],
+        "category": top_cat,
+        "subcategory": sub_cat,
+        "source": str(item.get("source") or "unknown"),
+    }
+
+
+def export_sample_json(
+    sample_date: str,
+    items: list[dict[str, Any]],
+    json_path: str,
+    sampled_at: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Write classified feed sample to JSON file with {sample_date, sampled_at, items}."""
+    ts = (sampled_at.astimezone(SG_TZ) if sampled_at else now_sg()).isoformat()
+    payload = {
+        "sample_date": sample_date,
+        "sampled_at": ts,
+        "items": [to_export_item(it) for it in items],
+    }
+    parent = os.path.dirname(os.path.abspath(json_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return payload
+
+
+def import_sample_json(
+    json_path: str,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Import a sample JSON file and upsert ONLY its sample_date row into SQLite feed_samples."""
+    with open(json_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or not payload.get("sample_date"):
+        raise ValueError(f"Invalid feed sample JSON: {json_path}")
+    sample_date = str(payload["sample_date"]).strip()
+    raw_items = payload.get("items") or []
+    sampled_at_dt: datetime.datetime | None = None
+    if payload.get("sampled_at"):
+        try:
+            sampled_at_dt = datetime.datetime.fromisoformat(str(payload["sampled_at"]))
+        except Exception:
+            sampled_at_dt = None
+    store = FeedSampleStore(db_path=db_path)
+    saved = store.save_sample(sample_date=sample_date, items=raw_items, sampled_at=sampled_at_dt)
+    summary = summarize_classified_items(raw_items)
+    return {
+        "ok": True,
+        "sample_date": sample_date,
+        "summary": summary,
+        "record": saved,
+    }
+
+
 def summarize_classified_items(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute counts and percentages from classified items."""
     counts: dict[str, int] = {cat: 0 for cat in ALL_CATEGORIES}
     sources: dict[str, int] = {"rule": 0, "gemini": 0, "unknown": 0}
     for it in items:
-        cat = it.get("category", "unknown")
-        if cat not in counts:
-            cat = "unknown"
+        cat = _resolve_effective_category(it)
         counts[cat] += 1
         src = it.get("source", "unknown")
         sources[src] = sources.get(src, 0) + 1
@@ -1103,66 +1185,22 @@ async def scrape_douyin_recommend_feed(
 
             page.on("response", _on_response)
 
-            logger.info("🌐 Opening Douyin homepage and switching to 推荐 feed (read-only fast scroll)...")
-            # Use wait_until="commit" so Lightsail (SG) doesn't stall on slow mainland analytics scripts
-            await page.goto("https://www.douyin.com/", wait_until="commit", timeout=45000)
+            logger.info("🌐 Opening Douyin 推荐 feed directly (read-only fast scroll)...")
+            collecting_active = True
+            await page.goto(
+                "https://www.douyin.com/?recommend=1&from_nav=1",
+                wait_until="commit",
+                timeout=45000,
+            )
 
-            # Wait for left navigation sidebar to render, then click 「推荐」
-            clicked_recommend = False
+            # Wait up to 12s for initial 推荐 feed video or API items to appear
             for _ in range(12):
-                await page.wait_for_timeout(1000)
-                block = await _detect_captcha_or_login_block(page, collected_count=1)
-                if block:
-                    png_path, html_path = await _save_captcha_debug_artifacts(page)
-                    detail = (
-                        f"signal={block['matched_signal']} | title={block['title']!r} | "
-                        f"url={block['url']} | png={png_path} | html={html_path}"
-                    )
-                    logger.warning(f"🚨 feed_sampler block detected ({block['kind']}): {detail}")
-                    raise FeedAuthOrCaptchaError(block["kind"], detail)
-
-                # Enable collection right before clicking 推荐 so its feed API response is captured
-                rec_el = await page.query_selector(
-                    '[data-e2e="navigation-recommend"], a[href*="recommend=1"]'
-                )
-                if rec_el is None:
-                    # Fallback: locate left sidebar item whose exact text is "推荐"
-                    rec_el = await page.evaluate_handle(
-                        """() => {
-                            const candidates = Array.from(document.querySelectorAll('a, div, span, li'));
-                            for (const el of candidates) {
-                                if ((el.innerText || '').trim() === '推荐') {
-                                    const rect = el.getBoundingClientRect();
-                                    if (rect.width > 0 && rect.height > 0 && rect.left < 220 && rect.top < 400) {
-                                        return el;
-                                    }
-                                }
-                            }
-                            return null;
-                        }"""
-                    )
-                    rec_el = rec_el.as_element() if rec_el else None
-
-                if rec_el is not None:
-                    collecting_active = True
-                    try:
-                        await rec_el.click()
-                        clicked_recommend = True
-                        logger.info("✅ Clicked left sidebar 「推荐」 tab.")
-                    except Exception as e:
-                        logger.warning(f"Click 「推荐」 failed ({e}), navigating directly to ?recommend=1")
-                        await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
-                        clicked_recommend = True
-                    break
-
-            if not clicked_recommend:
-                collecting_active = True
-                logger.info("Sidebar 「推荐」 not found; navigating directly to https://www.douyin.com/?recommend=1")
-                await page.goto("https://www.douyin.com/?recommend=1", wait_until="commit", timeout=45000)
-
-            # Wait up to 10s for initial 推荐 feed items to arrive
-            for _ in range(10):
-                if collected:
+                has_active = False
+                try:
+                    has_active = bool(await page.query_selector('[data-e2e="feed-active-video"]'))
+                except Exception:
+                    pass
+                if collected or has_active:
                     break
                 await page.wait_for_timeout(1000)
                 block = await _detect_captcha_or_login_block(page, collected_count=1)
@@ -1176,7 +1214,7 @@ async def scrape_douyin_recommend_feed(
                     raise FeedAuthOrCaptchaError(block["kind"], detail)
 
             logger.info(f"📍 Recommend feed ready: url={page.url} | initial_items={len(collected)}")
-            await _raise_if_blocked(page, len(collected))
+            await _raise_if_blocked(page, len(collected) + (1 if await page.query_selector('[data-e2e="feed-active-video"]') else 0))
 
             # Fast scroll without clicking or dwelling; stop as soon as we have `limit` items
             stagnant_steps = 0
@@ -1232,6 +1270,19 @@ async def scrape_douyin_recommend_feed(
     return collected[:limit]
 
 
+def resolve_auth_file(auth_file: str | None = None) -> str:
+    """Resolve douyin_auth.json checking explicit path, lightsail_bot/, then repo root."""
+    if auth_file:
+        return auth_file
+    bot_auth = os.path.join(BOT_DIR, "douyin_auth.json")
+    if os.path.exists(bot_auth):
+        return bot_auth
+    repo_auth = os.path.join(os.path.dirname(BOT_DIR), "douyin_auth.json")
+    if os.path.exists(repo_auth):
+        return repo_auth
+    return bot_auth
+
+
 async def run_feed_sample(
     auth_file: str | None = None,
     db_path: str | None = None,
@@ -1239,12 +1290,13 @@ async def run_feed_sample(
     use_gemini: bool = True,
     notify_on_auth_error: bool = True,
     now: datetime.datetime | None = None,
+    export_json_path: str | None = None,
 ) -> dict[str, Any]:
-    """End-to-end sample + classify + persist into SQLite feed_samples.
+    """End-to-end sample + classify + persist into SQLite feed_samples (and optional JSON export).
 
     On captcha or login expiry: stops immediately, notifies Telegram ONCE, never retries.
     """
-    target_auth = auth_file or os.path.join(BOT_DIR, "douyin_auth.json")
+    target_auth = resolve_auth_file(auth_file)
     current = now.astimezone(SG_TZ) if now else now_sg()
     sample_date = today_sg_str(current)
 
@@ -1264,9 +1316,13 @@ async def run_feed_sample(
         return {"ok": False, "error": e.kind, "detail": e.detail, "sample_date": sample_date}
 
     classified = classify_feed_items(raw_items, use_gemini=use_gemini)
+    export_items = [to_export_item(it) for it in classified]
+    if export_json_path:
+        export_sample_json(sample_date, export_items, export_json_path, sampled_at=current)
+
     store = FeedSampleStore(db_path=db_path)
-    saved = store.save_sample(sample_date=sample_date, items=classified, sampled_at=current)
-    summary = summarize_classified_items(classified)
+    saved = store.save_sample(sample_date=sample_date, items=export_items, sampled_at=current)
+    summary = summarize_classified_items(export_items)
 
     logger.info(
         f"📊 feed_sampler done ({sample_date}): total={summary['total_count']}, "
@@ -1279,7 +1335,62 @@ async def run_feed_sample(
         "sample_date": sample_date,
         "summary": summary,
         "record": saved,
+        "export_json_path": export_json_path,
     }
+
+
+def format_sync_confirmation_message(result: dict[str, Any]) -> str:
+    """Format concise Telegram confirmation after local sample is synced into Lightsail habit.db."""
+    s = result["summary"]
+    pcts = s["by_target_pct"]
+    sub_parts = " / ".join(f"{CATEGORY_LABELS[c]} {pcts[c]}%" for c in TARGET_CATEGORIES)
+    return (
+        f"✅ 抖音推荐流采样已同步（{result['sample_date']}）\n"
+        f"• 有效样本：{s['valid_count']} 条（共 {s['total_count']} 条，unknown {s['unknown_count']}）\n"
+        f"• 目标总计：{s['target_pct']}%（{sub_parts}）\n"
+        f"• 分心：{s['distraction_pct']}% | 中性：{round(s['neutral_count']/s['valid_count']*100, 1) if s['valid_count'] else 0.0}%"
+    )
+
+
+def sync_sample_json_to_lightsail(
+    json_path: str,
+    sample_date: str,
+    host: str | None = None,
+    key_path: str | None = None,
+    remote_repo: str = "/home/ubuntu/Obsidian_Organizer",
+) -> None:
+    """SCP sample JSON to Lightsail /tmp, upsert into habit.db via SSH, delete remote temp file, and notify Telegram."""
+    load_dotenv()
+    target_host = (host or os.getenv("LIGHTSAIL_SSH_HOST") or "ubuntu@13.229.53.129").strip()
+    repo_root = os.path.dirname(BOT_DIR)
+    target_key = (
+        key_path
+        or os.getenv("LIGHTSAIL_SSH_KEY")
+        or os.path.join(repo_root, "LightsailDefaultKey-ap-southeast-1.pem")
+    )
+    remote_tmp = f"/tmp/feed_sample_{sample_date}.json"
+
+    ssh_opts = ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
+    if target_key and os.path.exists(target_key):
+        ssh_opts = ["-i", target_key] + ssh_opts
+
+    logger.info(f"📤 Uploading {json_path} -> {target_host}:{remote_tmp}")
+    subprocess.run(
+        ["scp", *ssh_opts, json_path, f"{target_host}:{remote_tmp}"],
+        check=True,
+    )
+
+    remote_cmd = (
+        f"cd {remote_repo} && "
+        f"{remote_repo}/lightsail_bot/venv/bin/python lightsail_bot/feed_sampler.py "
+        f"--import-json {remote_tmp} --delete-after-import --notify-sync"
+    )
+    logger.info(f"🔄 Upserting into Lightsail habit.db via SSH...")
+    subprocess.run(
+        ["ssh", *ssh_opts, target_host, remote_cmd],
+        check=True,
+    )
+    logger.info("✅ Synced to Lightsail and cleaned remote temp file.")
 
 
 def format_sample_report(result: dict[str, Any]) -> str:
@@ -1302,10 +1413,63 @@ def format_sample_report(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-if __name__ == "__main__":
+def _cli_main() -> None:
+    if sys.platform == "win32":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
-    res = asyncio.run(run_feed_sample())
-    print(format_sample_report(res))
+
+    parser = argparse.ArgumentParser(description="Douyin recommendation feed sampler & Lightsail sync")
+    parser.add_argument("--limit", type=int, default=DEFAULT_SAMPLE_LIMIT, help="Max items to sample (default 50)")
+    parser.add_argument("--export-json", default="", help="Optional path to export sample JSON")
+    parser.add_argument("--import-json", default="", help="Import sample JSON and upsert into habit.db")
+    parser.add_argument("--delete-after-import", action="store_true", help="Delete JSON file after successful import")
+    parser.add_argument("--notify-sync", action="store_true", help="Send Telegram confirmation after import")
+    parser.add_argument("--sync-lightsail", action="store_true", help="Run local sample, export JSON, and sync to Lightsail")
+    parser.add_argument("--no-gemini", action="store_true", help="Disable Gemini fallback (rules only)")
+    args = parser.parse_args()
+
+    if args.import_json:
+        res = import_sample_json(args.import_json)
+        print(format_sample_report(res))
+        if args.notify_sync:
+            _notify_telegram_once(format_sync_confirmation_message(res))
+        if args.delete_after_import and os.path.exists(args.import_json):
+            os.remove(args.import_json)
+        return
+
+    tmp_json_path = args.export_json
+    created_tmp = False
+    if args.sync_lightsail and not tmp_json_path:
+        fd, tmp_json_path = tempfile.mkstemp(prefix="feed_sample_", suffix=".json")
+        os.close(fd)
+        created_tmp = True
+
+    try:
+        res = asyncio.run(
+            run_feed_sample(
+                limit=args.limit,
+                use_gemini=not args.no_gemini,
+                export_json_path=tmp_json_path or None,
+            )
+        )
+        print(format_sample_report(res))
+        if args.sync_lightsail and res.get("ok") and tmp_json_path:
+            sync_sample_json_to_lightsail(tmp_json_path, res["sample_date"])
+    finally:
+        if created_tmp and tmp_json_path and os.path.exists(tmp_json_path):
+            try:
+                os.remove(tmp_json_path)
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    _cli_main()
