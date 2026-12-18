@@ -1298,6 +1298,8 @@ async def scrape_douyin_recommend_feed(
                     raise FeedAuthOrCaptchaError(block["kind"], detail)
 
             logger.info(f"📍 Recommend feed ready: url={page.url} | initial_items={len(collected)}")
+            # Allow Douyin's React player 3s to hydrate scroll/arrow event listeners before scrolling
+            await page.wait_for_timeout(3000)
             await _raise_if_blocked(page, len(collected) + (1 if await page.query_selector('[data-e2e="feed-active-video"]') else 0))
 
             # Fast scroll without clicking or dwelling; bounded by 180s total, 3s/step, 5 consecutive misses
@@ -1377,7 +1379,7 @@ async def scrape_douyin_recommend_feed(
                         await asyncio.wait_for(page.keyboard.press("ArrowDown"), timeout=1.0)
                     except Exception:
                         pass
-                await page.wait_for_timeout(850)
+                await page.wait_for_timeout(1100)
 
                 try:
                     await asyncio.wait_for(_raise_if_blocked(page, len(collected)), timeout=step_timeout_sec)
