@@ -190,6 +190,28 @@ class HabitStore:
                     filepath   TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS reading_thoughts (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    book               TEXT NOT NULL,
+                    chapter            TEXT NOT NULL DEFAULT '',
+                    thought            TEXT NOT NULL,
+                    quote              TEXT NOT NULL DEFAULT '',
+                    created_at         TEXT NOT NULL,
+                    content_hash       TEXT NOT NULL UNIQUE,
+                    last_reviewed_at   TEXT,
+                    last_review_status TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_reading_thoughts_book ON reading_thoughts(book);
+                CREATE INDEX IF NOT EXISTS idx_reading_thoughts_created ON reading_thoughts(created_at);
+                CREATE TABLE IF NOT EXISTS reading_books (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    book           TEXT NOT NULL UNIQUE,
+                    author         TEXT NOT NULL DEFAULT '',
+                    finished_date  TEXT NOT NULL DEFAULT '',
+                    summary        TEXT NOT NULL DEFAULT '',
+                    card_synced_at TEXT,
+                    updated_at     TEXT NOT NULL
+                );
                 """
             )
             # Safe migration for existing habit.db

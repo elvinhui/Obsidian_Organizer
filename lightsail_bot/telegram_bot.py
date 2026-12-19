@@ -65,6 +65,17 @@ from shift_schedule import (
 )
 from screentime_store import CATEGORY_LABELS, ScreenTimeStore
 from feed_sampler import FeedSampleStore
+from reading_thoughts import (
+    READING_CARD_MIN_THOUGHTS,
+    ReadingThoughtStore,
+    format_ingest_reply,
+    format_weekly_review_line,
+    get_reading_card_path,
+    get_reading_card_rel_path,
+    is_weread_export,
+    parse_single_text_thought,
+    parse_single_voice_thought,
+)
 
 # Load environment variables
 load_dotenv()
@@ -161,9 +172,20 @@ DEBUGGER_ARCHIVE_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "�
 COURT_ARCHIVE_DIR = os.path.join(OBSIDIAN_BASE_PATH, "03 资产库_Areas", "投资建议")
 CHAT_ID_FILE = os.path.join(os.path.dirname(__file__), "registered_users.json")
 
-# Local SQLite stores for v2 habit check-ins and screen time (no rclone on hot paths)
+# Local SQLite stores for v2 habit check-ins, reading thoughts, and screen time (no rclone on hot paths)
 habit_store = HabitStore()
 screentime_store = ScreenTimeStore()
+reading_store = ReadingThoughtStore(habit_store.db_path)
+_DEFAULT_READING_STORE = reading_store
+
+
+def _get_reading_store() -> ReadingThoughtStore:
+    """Return active ReadingThoughtStore, respecting monkeypatches of either reading_store or habit_store."""
+    if reading_store is not None and reading_store is not _DEFAULT_READING_STORE:
+        return reading_store
+    if reading_store is not None and reading_store.db_path == habit_store.db_path:
+        return reading_store
+    return ReadingThoughtStore(habit_store.db_path)
 
 
 def verify_screentime_api_key(provided_key: str | None) -> bool:
@@ -854,6 +876,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             logging.getLogger(__name__).error(f"Error saving open question answer: {e}")
             await update.message.reply_text(f"❌ 发生错误：{e}")
         return
+
+    # Reading thoughts ingestion (WeChat Read export or '想法：' single thought) - bypasses classify_and_save
+    if is_weread_export(text):
+        st = _get_reading_store()
+        res = await asyncio.to_thread(st.ingest_weread_export, text, now_sg())
+        reply_text, ready = format_ingest_reply(res["book"], res["added"], res["total"])
+        markup = build_reading_card_prompt_markup(res["book_id"]) if ready else None
+        await update.message.reply_text(reply_text, reply_markup=markup)
+        return
+
+    single_thought = parse_single_text_thought(text)
+    if single_thought is not None:
+        st = _get_reading_store()
+        res = await asyncio.to_thread(st.ingest_single_thought, single_thought, now=now_sg())
+        reply_text, ready = format_ingest_reply(res["book"], res["added"], res["total"])
+        markup = build_reading_card_prompt_markup(res["book_id"]) if ready else None
+        await update.message.reply_text(reply_text, reply_markup=markup)
+        return
         
     await update.message.reply_text("⏳ 正在思考如何分类并写入库中...")
     try:
@@ -1255,6 +1295,15 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 _clear_active_answering_oq(chat_id, context)
             else:
                 await update.message.reply_text("❌ 保存失败，请查看服务器日志。")
+            return
+
+        voice_thought = parse_single_voice_thought(transcript)
+        if voice_thought is not None:
+            st = _get_reading_store()
+            res = await asyncio.to_thread(st.ingest_single_thought, voice_thought, now=now_sg())
+            reply_text, ready = format_ingest_reply(res["book"], res["added"], res["total"])
+            markup = build_reading_card_prompt_markup(res["book_id"]) if ready else None
+            await update.message.reply_text(reply_text, reply_markup=markup)
             return
 
         await update.message.reply_text(f"🎙️ 听写完成：\n{transcript}\n\n正在进行分类入库...")
@@ -2113,6 +2162,143 @@ def sync_weekly_screentime_report(ref_date: datetime.date | None = None) -> tupl
             os.remove(temp_path)
 
 
+def build_reading_card_prompt_markup(book_id: int) -> InlineKeyboardMarkup:
+    """Inline buttons offered when a book reaches >= 5 thoughts (on-demand sync only)."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📚 同步进 Obsidian", callback_data=f"rcard:sync:{int(book_id)}"),
+            InlineKeyboardButton("暂不", callback_data=f"rcard:skip:{int(book_id)}"),
+        ]
+    ])
+
+
+def sync_reading_card_to_obsidian(
+    book: str,
+    store: ReadingThoughtStore | None = None,
+) -> tuple[str, bool]:
+    """Generate reading card markdown and sync to 07 洞见库_Insights/读书_<书名>.md via rclone."""
+    st = store or _get_reading_store()
+    filename, md_content = st.render_reading_card(book, require_min_thoughts=True)
+    dest_path = get_reading_card_path(OBSIDIAN_BASE_PATH, book)
+    temp_path = os.path.join(tempfile.gettempdir(), f"reading_card_{uuid4()}.md")
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(md_content)
+        ok = rclone_write_new(temp_path, dest_path)
+        if ok:
+            st.mark_card_synced(book, now=now_sg())
+            logger.info(f"Reading card synced: {dest_path}")
+        else:
+            logger.error(f"Reading card sync failed: {dest_path}")
+        return dest_path, ok
+    except Exception as e:
+        logger.error(f"Reading card sync error: {e}")
+        return dest_path, False
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+@require_authorized
+async def reading_card_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle on-demand reading card sync buttons: rcard:sync:<book_id> / rcard:skip:<book_id>."""
+    query = update.callback_query
+    data = query.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await query.answer("无效操作")
+        return
+    _, action, raw_book_id = parts
+    try:
+        book_id = int(raw_book_id)
+    except ValueError:
+        await query.answer("无效书籍 ID")
+        return
+
+    if action == "skip":
+        await query.answer("好的，暂不同步")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        return
+
+    if action != "sync":
+        await query.answer("未知操作")
+        return
+
+    st = _get_reading_store()
+    book_meta = st.get_book_by_id(book_id)
+    if not book_meta:
+        await query.answer("未找到对应书籍记录")
+        return
+
+    book_title = book_meta["book"]
+    count = st.count_thoughts_for_book(book_title)
+    if count < READING_CARD_MIN_THOUGHTS:
+        await query.answer(f"不足 {READING_CARD_MIN_THOUGHTS} 条，暂不生成读书卡")
+        return
+
+    await query.answer("📚 正在同步读书卡...")
+    try:
+        dest_path, ok = await asyncio.to_thread(sync_reading_card_to_obsidian, book_title, st)
+    except ValueError as ve:
+        if query.message:
+            await query.message.reply_text(str(ve))
+        return
+
+    if ok:
+        rel_path = get_reading_card_rel_path(book_title)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        if query.message:
+            await query.message.reply_text(f"✅ 读书卡已同步进 Obsidian：{rel_path}")
+    else:
+        if query.message:
+            await query.message.reply_text(f"❌ 《{book_title}》读书卡同步失败，请稍后重试。")
+
+
+@require_authorized
+async def reading_review_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle weekly reading-thought review buttons: rrev:<thought_id>:<used|not_used|skipped>."""
+    query = update.callback_query
+    data = query.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await query.answer("无效操作")
+        return
+    _, raw_thought_id, status = parts
+    try:
+        thought_id = int(raw_thought_id)
+    except ValueError:
+        await query.answer("无效想法 ID")
+        return
+
+    st = _get_reading_store()
+    try:
+        updated = st.record_review_response(thought_id, status, now=now_sg())
+    except ValueError:
+        await query.answer("未知状态")
+        return
+
+    if updated is None:
+        await query.answer("未找到该条想法")
+        return
+
+    if status == "used":
+        msg = "✅ 已记为「用上了」。"
+    elif status == "not_used":
+        msg = "📝 已记为「没用上」。"
+    else:
+        msg = "⏭ 已跳过这条读书复盘。"
+
+    await query.answer(msg, show_alert=False)
+    if query.message:
+        await query.message.reply_text(msg)
+
+
 @require_authorized
 async def weekly_feedback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle one-click weekly feedback buttons (wf:<iso_week>:<reason>); adjust by rule, no follow-up."""
@@ -2234,6 +2420,17 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
     ml_title = (ml.get("title") if ml else "") or "未设置"
     lines.append(f"• 当前主线：{ml_title}")
 
+    reading_st = _get_reading_store()
+    picked_reading = reading_st.pick_weekly_review_thought(now=now, mark_shown=False)
+    reading_review_buttons_row = None
+    if picked_reading:
+        lines.append(format_weekly_review_line(picked_reading))
+        reading_review_buttons_row = [
+            InlineKeyboardButton("✅ 用上了", callback_data=f"rrev:{picked_reading['id']}:used"),
+            InlineKeyboardButton("🙅 没用上", callback_data=f"rrev:{picked_reading['id']}:not_used"),
+            InlineKeyboardButton("⏭ 跳过", callback_data=f"rrev:{picked_reading['id']}:skipped"),
+        ]
+
     iso_week = stats["iso_week"]
     mainline_buttons_row = [
         InlineKeyboardButton("✅ 主线没变", callback_data="mainline:keep"),
@@ -2272,6 +2469,8 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Failed to attach weekly open question: {e}")
         message_text = "\n".join(lines)
 
+    if reading_review_buttons_row:
+        button_rows.append(reading_review_buttons_row)
     button_rows.append(mainline_buttons_row)
     button_rows.append(feedback_buttons_row)
     reply_markup = InlineKeyboardMarkup(button_rows)
@@ -2291,6 +2490,72 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
 
     if sent_any and unannounced_adj:
         habit_store.mark_time_adjustments_announced()
+    if sent_any and picked_reading:
+        reading_st.mark_thought_shown(picked_reading["id"], now=now)
+
+
+def preview_weekly_summary(
+    ref_now: datetime.datetime | None = None,
+    store: ReadingThoughtStore | None = None,
+) -> dict:
+    """Build a read-only preview of the Sunday 16:00 weekly summary without pushing or mutating cooldowns."""
+    now = ref_now.astimezone(SG_TZ) if ref_now else now_sg()
+    st_summary = screentime_store.get_week_summary(now.date())
+    pending_reviews = _count_weekly_pending_reviews(now.date())
+    stats = habit_store.get_week_stats(now.date())
+    resp_stats = habit_store.get_weekly_response_stats(now.date())
+    cadence = habit_store.get_cadence_state()
+
+    shift_short = {"early": "早班", "late": "晚班", "rest": "休息", "fixed": "工作日"}
+    shift_parts = []
+    for st_key in ("early", "late", "rest", "fixed"):
+        if st_key in resp_stats["by_shift"]:
+            info = resp_stats["by_shift"][st_key]
+            shift_parts.append(f"{shift_short[st_key]} {info['responded']}/{info['pushed']}")
+    shift_breakdown = f"（{' · '.join(shift_parts)}）" if shift_parts else ""
+
+    filename = f"习惯周报_{stats['iso_week']}.md"
+    lines = [
+        f"📊 本周复盘（{stats['iso_week']}）",
+        f"• 本周完成：{stats['days_any_done']}/7 天（主线 {stats['done_by_habit']['mainline']}/7 · 停顿 {stats['done_by_habit']['pause']}/7）",
+        f"• 本周响应率：{resp_stats['response_rate_pct']}%（{resp_stats['responded_days']}/{resp_stats['pushed_days']}）{shift_breakdown}",
+        f"• 本周复习：{pending_reviews} 张待完成",
+        f"• 习惯周报：✅ {filename}（预览）",
+    ]
+    if st_summary["has_data"]:
+        top_app = st_summary["top_apps"][0]["name"] if st_summary["top_apps"] else "—"
+        lines.append(
+            f"• 屏幕时间：日均 {ScreenTimeStore.fmt_hm(st_summary['avg_daily_minutes'])} · "
+            f"分心 {st_summary['distraction_pct']}% · Top: {top_app}"
+        )
+    try:
+        feed_line = FeedSampleStore().format_weekly_summary_line(now.date())
+        lines.append(feed_line)
+    except Exception:
+        pass
+    if cadence["mode"] == "paused":
+        lines.append("• 推送状态：习惯推送已暂停（/today 仍可手动使用，发 /daily 恢复）")
+    elif cadence["mode"] == "alternate":
+        lines.append("• 推送节奏：当前为隔天推（周一/三/五），发 /daily 恢复每天，发 /pause 暂停")
+
+    ml = load_mainline()
+    ml_title = (ml.get("title") if ml else "") or "未设置"
+    lines.append(f"• 当前主线：{ml_title}")
+
+    reading_st = store or _get_reading_store()
+    picked_reading = reading_st.pick_weekly_review_thought(now=now, mark_shown=False)
+    button_rows: list[list[str]] = []
+    if picked_reading:
+        lines.append(format_weekly_review_line(picked_reading))
+        button_rows.append(["✅ 用上了", "🙅 没用上", "⏭ 跳过"])
+    button_rows.append(["✅ 主线没变", "✏️ 更新主线"])
+    button_rows.append(["⏰ 时间不对", "📄 内容没用", "😮‍💨 太累", "🫠 忘了"])
+
+    return {
+        "text": "\n".join(lines),
+        "buttons": button_rows,
+        "picked_reading": picked_reading,
+    }
 
 
 async def oq_index_refresh_job(context: ContextTypes.DEFAULT_TYPE):
@@ -2886,6 +3151,8 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(card_callback_handler, pattern="^card:"))
     application.add_handler(CallbackQueryHandler(mainline_callback_handler, pattern="^mainline:"))
     application.add_handler(CallbackQueryHandler(weekly_feedback_handler, pattern="^wf:"))
+    application.add_handler(CallbackQueryHandler(reading_card_callback_handler, pattern="^rcard:"))
+    application.add_handler(CallbackQueryHandler(reading_review_callback_handler, pattern="^rrev:"))
 
 
 def main() -> None:
