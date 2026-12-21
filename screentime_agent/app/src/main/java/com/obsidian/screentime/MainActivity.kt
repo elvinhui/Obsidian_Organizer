@@ -12,20 +12,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import androidx.work.BackoffPolicy
-import androidx.work.Constraints
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
-import java.util.Calendar
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private lateinit var statusView: TextView
+    private lateinit var uploadRecordView: TextView
     private lateinit var permView: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,12 +30,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "Obsidian 屏幕时间采集器 (v2.6)"
+            text = "Obsidian 屏幕时间采集器 (v2.6.1)"
             textSize = 20f
         }
         permView = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 16)
+            setPadding(0, 16, 0, 12)
+        }
+
+        uploadRecordView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 8, 0, 16)
         }
 
         val btnUsagePerm = Button(this).apply {
@@ -67,7 +65,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val honorHint = TextView(this).apply {
-            text = "3. Honor 手机请在「设置 → 应用 → 应用启动管理」关闭本 App 的自动管理，开启「允许自启动 + 允许后台活动」。"
+            text = "3. Honor 手机请在「设置 → 应用 → 应用启动管理」关闭本 App 的自动管理，开启「允许自启动 + 允许关联启动 + 允许后台活动」。"
             textSize = 13f
             setPadding(0, 12, 0, 24)
         }
@@ -85,11 +83,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnSave = Button(this).apply {
-            text = "保存设置并启用每日 12:00 自动上报"
+            text = "保存设置并启用自动上报（12:00 + 6h + 解锁补传）"
             setOnClickListener {
                 ConfigStore.save(this@MainActivity, urlInput.text.toString(), keyInput.text.toString())
-                scheduleDailyNoonUpload()
-                statusView.text = "✅ 设置已保存，每日 12:00 左右自动上报昨日完整数据。"
+                WorkScheduler.scheduleAll(this@MainActivity)
+                statusView.text = "✅ 设置已保存，已启用每日 12:00 + 每 6 小时 + 解锁/开机静默检查（>20 小时自动补传近 3 天）。"
+                refreshUploadRecordStatus()
             }
         }
 
@@ -98,34 +97,37 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 statusView.text = "⏳ 正在采集近 3 天数据并上报..."
                 ioExecutor.execute {
-                    val outcome = ScreenTimeUploader.uploadRecentDays(this@MainActivity, days = 3)
+                    val outcome = ScreenTimeUploader.manualUploadRecentDays(this@MainActivity, days = 3)
                     runOnUiThread {
                         statusView.text = if (outcome.success) "✅ ${outcome.message}" else "❌ ${outcome.message}"
+                        refreshUploadRecordStatus()
                     }
                 }
             }
         }
 
         statusView = TextView(this).apply {
-            text = "就绪。每日中午自动上报昨日数据，也可点击上方按钮手动测试。"
+            text = "就绪。每日 12:00 / 每 6 小时 / 解锁开机距上次成功 >20 小时自动静默上报近 3 天。"
             textSize = 14f
             setPadding(0, 20, 0, 0)
         }
 
         listOf(
-            title, permView, btnUsagePerm, btnBattery, honorHint,
+            title, permView, uploadRecordView, btnUsagePerm, btnBattery, honorHint,
             urlInput, keyInput, btnSave, btnUploadNow, statusView
         ).forEach { root.addView(it) }
 
         val scroll = ScrollView(this).apply { addView(root) }
         setContentView(scroll)
 
-        scheduleDailyNoonUpload()
+        WorkScheduler.scheduleAll(this)
+        refreshUploadRecordStatus()
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionStatus()
+        refreshUploadRecordStatus()
     }
 
     private fun refreshPermissionStatus() {
@@ -135,30 +137,20 @@ class MainActivity : AppCompatActivity() {
         permView.text = "权限状态：使用情况访问 ${if (usageOk) "✅" else "❌"}  |  电池白名单 ${if (batteryOk) "✅" else "⚠️ 未设置"}"
     }
 
-    private fun scheduleDailyNoonUpload() {
-        val now = Calendar.getInstance()
-        val nextNoon = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 12)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            if (before(now)) add(Calendar.DAY_OF_YEAR, 1)
+    private fun refreshUploadRecordStatus() {
+        val lastSuccessStr = ConfigStore.formatTimestamp(ConfigStore.getLastSuccessAtMs(this))
+        val lastAttemptMs = ConfigStore.getLastAttemptAtMs(this)
+        val lastResult = ConfigStore.getLastAttemptResult(this)
+        val lastSource = ConfigStore.getLastAttemptSource(this)
+
+        val attemptLine = if (lastAttemptMs > 0L && lastResult.isNotBlank()) {
+            val timeStr = ConfigStore.formatTimestamp(lastAttemptMs)
+            val srcPrefix = if (lastSource.isNotBlank()) "[$lastSource $timeStr] " else "[$timeStr] "
+            "$srcPrefix$lastResult"
+        } else {
+            "暂无记录"
         }
-        val initialDelayMs = (nextNoon.timeInMillis - now.timeInMillis).coerceAtLeast(60_000L)
 
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
-
-        val request = PeriodicWorkRequestBuilder<UploadWorker>(24, TimeUnit.HOURS)
-            .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
-            .setConstraints(constraints)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
-            .build()
-
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "daily_screentime_upload",
-            ExistingPeriodicWorkPolicy.KEEP,
-            request
-        )
+        uploadRecordView.text = "上次成功上报：$lastSuccessStr\n上次尝试结果：$attemptLine"
     }
 }

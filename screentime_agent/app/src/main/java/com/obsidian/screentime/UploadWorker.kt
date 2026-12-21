@@ -7,27 +7,77 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 object ConfigStore {
     private const val PREFS_NAME = "screentime_agent_prefs"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_API_KEY = "api_key"
+    private const val KEY_LAST_SUCCESS_AT_MS = "last_success_at_ms"
+    private const val KEY_LAST_ATTEMPT_AT_MS = "last_attempt_at_ms"
+    private const val KEY_LAST_ATTEMPT_RESULT = "last_attempt_result"
+    private const val KEY_LAST_ATTEMPT_SOURCE = "last_attempt_source"
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun getServerUrl(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_SERVER_URL, "")?.trim().orEmpty()
+        prefs(context).getString(KEY_SERVER_URL, "")?.trim().orEmpty()
 
     fun getApiKey(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_API_KEY, "")?.trim().orEmpty()
+        prefs(context).getString(KEY_API_KEY, "")?.trim().orEmpty()
 
     fun save(context: Context, serverUrl: String, apiKey: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs(context)
             .edit()
             .putString(KEY_SERVER_URL, serverUrl.trim())
             .putString(KEY_API_KEY, apiKey.trim())
             .apply()
+    }
+
+    fun getLastSuccessAtMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_SUCCESS_AT_MS, 0L)
+
+    fun getLastAttemptAtMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_ATTEMPT_AT_MS, 0L)
+
+    fun getLastAttemptResult(context: Context): String =
+        prefs(context).getString(KEY_LAST_ATTEMPT_RESULT, "")?.trim().orEmpty()
+
+    fun getLastAttemptSource(context: Context): String =
+        prefs(context).getString(KEY_LAST_ATTEMPT_SOURCE, "")?.trim().orEmpty()
+
+    fun recordAttempt(
+        context: Context,
+        attemptAtMs: Long,
+        success: Boolean,
+        summary: String,
+        source: String
+    ) {
+        val editor = prefs(context).edit()
+            .putLong(KEY_LAST_ATTEMPT_AT_MS, attemptAtMs)
+            .putString(KEY_LAST_ATTEMPT_RESULT, summary)
+            .putString(KEY_LAST_ATTEMPT_SOURCE, source)
+        if (success) {
+            editor.putLong(KEY_LAST_SUCCESS_AT_MS, attemptAtMs)
+        }
+        editor.apply()
+    }
+
+    fun formatTimestamp(ms: Long): String {
+        if (ms <= 0L) return "暂无记录"
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ms))
+    }
+}
+
+class PrefsUploadStateStore(private val appContext: Context) : UploadStateStore {
+    override fun getLastSuccessAtMs(): Long = ConfigStore.getLastSuccessAtMs(appContext)
+
+    override fun recordAttempt(attemptAtMs: Long, success: Boolean, summary: String, source: String) {
+        ConfigStore.recordAttempt(appContext, attemptAtMs, success, summary, source)
     }
 }
 
@@ -38,18 +88,27 @@ object ScreenTimeUploader {
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    data class UploadOutcome(val success: Boolean, val code: Int, val message: String)
+    @Volatile
+    private var sharedCoordinator: UploadCoordinator? = null
+
+    private fun getCoordinator(context: Context): UploadCoordinator {
+        return sharedCoordinator ?: synchronized(this) {
+            sharedCoordinator ?: UploadCoordinator(PrefsUploadStateStore(context.applicationContext)).also {
+                sharedCoordinator = it
+            }
+        }
+    }
 
     fun buildEndpoint(rawUrl: String): String {
         val cleaned = rawUrl.trim().trimEnd('/')
         return if (cleaned.endsWith("/screentime")) cleaned else "$cleaned/screentime"
     }
 
-    fun uploadPayload(context: Context, payload: org.json.JSONObject): UploadOutcome {
+    fun uploadPayload(context: Context, payload: org.json.JSONObject): UploadAttemptOutcome {
         val serverUrl = ConfigStore.getServerUrl(context)
         val apiKey = ConfigStore.getApiKey(context)
         if (serverUrl.isBlank() || apiKey.isBlank()) {
-            return UploadOutcome(false, 0, "请先在设置中填写服务器地址和 API Key")
+            return UploadAttemptOutcome(false, 0, "请先在设置中填写服务器地址和 API Key", errorType = "ConfigMissing")
         }
 
         val endpoint = buildEndpoint(serverUrl)
@@ -65,17 +124,28 @@ object ScreenTimeUploader {
             httpClient.newCall(req).execute().use { resp ->
                 val respBody = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    UploadOutcome(
-                        true,
-                        resp.code,
-                        "${payload.optString("date")}(${payload.optJSONArray("apps")?.length() ?: 0} Apps)"
+                    UploadAttemptOutcome(
+                        success = true,
+                        code = resp.code,
+                        message = "${payload.optString("date")}(${payload.optJSONArray("apps")?.length() ?: 0} Apps)"
                     )
                 } else {
-                    UploadOutcome(false, resp.code, "HTTP ${resp.code}: ${respBody.take(120)}")
+                    UploadAttemptOutcome(
+                        success = false,
+                        code = resp.code,
+                        message = "HTTP ${resp.code}: ${respBody.take(120)}",
+                        errorType = "HTTP_${resp.code}"
+                    )
                 }
             }
         } catch (e: Exception) {
-            UploadOutcome(false, -1, "网络错误: ${e.message}")
+            val errType = e.javaClass.simpleName.ifBlank { "Exception" }
+            UploadAttemptOutcome(
+                success = false,
+                code = -1,
+                message = "$errType: ${e.message ?: "网络异常"}",
+                errorType = errType
+            )
         }
     }
 
@@ -83,19 +153,19 @@ object ScreenTimeUploader {
      * Upload the last `days` completed calendar days (default 3-day idempotent backfill).
      * Server upserts by (date, device, package), so repeated uploads never double-count.
      */
-    fun uploadRecentDays(context: Context, days: Int = 3): UploadOutcome {
+    fun uploadRecentDays(context: Context, days: Int = 3): UploadAttemptOutcome {
         if (!UsageCollector.hasUsageAccess(context)) {
-            return UploadOutcome(false, 0, "未授予「使用情况访问」权限")
+            return UploadAttemptOutcome(false, 0, "未授予「使用情况访问」权限", errorType = "PermissionDenied")
         }
         val serverUrl = ConfigStore.getServerUrl(context)
         val apiKey = ConfigStore.getApiKey(context)
         if (serverUrl.isBlank() || apiKey.isBlank()) {
-            return UploadOutcome(false, 0, "请先在设置中填写服务器地址和 API Key")
+            return UploadAttemptOutcome(false, 0, "请先在设置中填写服务器地址和 API Key", errorType = "ConfigMissing")
         }
 
         val payloads = UsageCollector.collectRecentDaysPayloads(context, days)
         val okParts = mutableListOf<String>()
-        var lastError: UploadOutcome? = null
+        var lastError: UploadAttemptOutcome? = null
 
         for (payload in payloads) {
             val res = uploadPayload(context, payload)
@@ -110,17 +180,39 @@ object ScreenTimeUploader {
         }
 
         return if (lastError == null) {
-            UploadOutcome(true, 200, "近 ${days} 天上报成功：${okParts.joinToString(" / ")}")
+            UploadAttemptOutcome(true, 200, "近 ${days} 天上报成功：${okParts.joinToString(" / ")}")
         } else {
-            UploadOutcome(
-                false,
-                lastError.code,
-                "部分失败（已成功 ${okParts.size}/${payloads.size}）：${lastError.message}"
+            UploadAttemptOutcome(
+                success = false,
+                code = lastError.code,
+                message = "部分失败（已成功 ${okParts.size}/${payloads.size}）：${lastError.message}",
+                errorType = lastError.errorType
             )
         }
     }
 
-    fun uploadYesterday(context: Context): UploadOutcome = uploadRecentDays(context, 1)
+    /**
+     * Auto-upload entry point shared by 12:00 daily WorkManager, 6h periodic check,
+     * BOOT_COMPLETED, and USER_PRESENT. Enforces 20-hour throttle & single-flight lock.
+     */
+    fun autoUploadIfDue(context: Context, source: String, days: Int = 3): UploadAttemptOutcome {
+        val appCtx = context.applicationContext
+        return getCoordinator(appCtx).runAutoUpload(source = source) {
+            uploadRecentDays(appCtx, days = days)
+        }
+    }
+
+    /**
+     * Manual upload from MainActivity button: bypasses 20h throttle, updates UI status & last success.
+     */
+    fun manualUploadRecentDays(context: Context, days: Int = 3): UploadAttemptOutcome {
+        val appCtx = context.applicationContext
+        return getCoordinator(appCtx).runManualUpload(source = "手动") {
+            uploadRecentDays(appCtx, days = days)
+        }
+    }
+
+    fun uploadYesterday(context: Context): UploadAttemptOutcome = uploadRecentDays(context, 1)
 }
 
 class UploadWorker(
@@ -129,12 +221,16 @@ class UploadWorker(
 ) : Worker(appContext, params) {
 
     override fun doWork(): Result {
-        // Daily upload with 3-day idempotent backfill (covers missed days if killed or offline)
-        val outcome = ScreenTimeUploader.uploadRecentDays(applicationContext, days = 3)
+        val source = inputData.getString(KEY_TRIGGER_SOURCE) ?: "定时检查"
+        val outcome = ScreenTimeUploader.autoUploadIfDue(applicationContext, source = source, days = 3)
         return when {
-            outcome.success -> Result.success()
+            outcome.skipped || outcome.success -> Result.success()
             outcome.code == 401 -> Result.failure() // Wrong API key; don't spin retries
             else -> Result.retry()
         }
+    }
+
+    companion object {
+        const val KEY_TRIGGER_SOURCE = "trigger_source"
     }
 }

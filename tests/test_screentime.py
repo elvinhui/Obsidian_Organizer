@@ -167,3 +167,56 @@ def test_http_screentime_endpoint_auth_401_and_200(monkeypatch, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_screentime_logs_summary_without_api_key(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    secret_key = "ultra-secret-st-key-98765"
+    monkeypatch.setenv("SCREENTIME_API_KEY", secret_key)
+
+    import telegram_bot as tb
+
+    test_store = ScreenTimeStore(str(tmp_path / "http_st_log.db"))
+    monkeypatch.setattr(tb, "screentime_store", test_store)
+
+    server = HTTPServer(("127.0.0.1", 0), tb.UsageStatsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        caplog.set_level(logging.INFO, logger=tb.logger.name)
+        payload = json.dumps({
+            "date": "2026-12-20",
+            "device": "HONOR-PTP-N49",
+            "total_minutes": 120,
+            "unlocks": 25,
+            "apps": [
+                {"package": "md.obsidian", "name": "Obsidian", "minutes": 70},
+                {"package": "com.tencent.mm", "name": "微信", "minutes": 50},
+            ],
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/screentime",
+            data=payload,
+            headers={"Content-Type": "application/json", "X-API-Key": secret_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+
+        st_logs = [rec.getMessage() for rec in caplog.records if "[screentime]" in rec.getMessage()]
+        assert len(st_logs) == 1
+        line = st_logs[0]
+        assert "received_at=" in line
+        assert "date_range=2026-12-20" in line
+        assert "count=2" in line
+        # Secret API key MUST NEVER appear in any log record
+        assert all(secret_key not in rec.getMessage() for rec in caplog.records)
+    finally:
+        server.shutdown()
+        server.server_close()

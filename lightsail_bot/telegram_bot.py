@@ -65,6 +65,10 @@ from shift_schedule import (
 )
 from screentime_store import CATEGORY_LABELS, ScreenTimeStore
 from feed_sampler import FeedSampleStore
+from mainline_mailer import (
+    format_mainline_email_reply_suffix,
+    send_mainline_update_email,
+)
 from reading_thoughts import (
     READING_CARD_MIN_THOUGHTS,
     ReadingThoughtStore,
@@ -335,13 +339,40 @@ class UsageStatsHandler(BaseHTTPRequestHandler):
                 content_length = int(self.headers.get('Content-Length', 0))
                 post_data = self.rfile.read(content_length).decode('utf-8')
                 data = json.loads(post_data)
-                result = screentime_store.upsert_daily_usage(data)
-                self._send_json(200, {"status": "ok", **result})
-                threading.Thread(
-                    target=_check_and_alert_distraction_streak,
-                    args=(result["date"],),
-                    daemon=True,
-                ).start()
+
+                if isinstance(data, dict) and isinstance(data.get("days"), list):
+                    day_results = [screentime_store.upsert_daily_usage(d) for d in data["days"]]
+                    dates = sorted(r["date"] for r in day_results if r.get("date"))
+                    date_range = f"{dates[0]}..{dates[-1]}" if len(dates) > 1 else (dates[0] if dates else "none")
+                    total_apps = sum(int(r.get("apps_saved", 0)) for r in day_results)
+                    logger.info(
+                        "[screentime] received_at=%s date_range=%s days=%d count=%d",
+                        now_sg().strftime("%Y-%m-%d %H:%M:%S%z"),
+                        date_range,
+                        len(day_results),
+                        total_apps,
+                    )
+                    self._send_json(200, {"status": "ok", "days_saved": len(day_results), "apps_saved": total_apps, "results": day_results})
+                    if dates:
+                        threading.Thread(
+                            target=_check_and_alert_distraction_streak,
+                            args=(dates[-1],),
+                            daemon=True,
+                        ).start()
+                else:
+                    result = screentime_store.upsert_daily_usage(data)
+                    logger.info(
+                        "[screentime] received_at=%s date_range=%s days=1 count=%d",
+                        now_sg().strftime("%Y-%m-%d %H:%M:%S%z"),
+                        result["date"],
+                        int(result.get("apps_saved", 0)),
+                    )
+                    self._send_json(200, {"status": "ok", **result})
+                    threading.Thread(
+                        target=_check_and_alert_distraction_streak,
+                        args=(result["date"],),
+                        daemon=True,
+                    ).start()
             except ValueError as ve:
                 self._send_json(400, {"error": str(ve)})
             except Exception as e:
@@ -847,10 +878,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if context.user_data.pop("editing_mainline", False):
-        saved = _save_mainline_from_text(text)
+        saved, mail_res = await _update_mainline_and_notify(text)
         updated_date = saved["updated_at"][:10]
+        mail_suffix = format_mainline_email_reply_suffix(mail_res)
         await update.message.reply_text(
-            f"✅ 主线已更新为：{saved['title']}" + (f"\n🔗 {saved['url']}" if saved.get("url") else "") + f"\n🕒 更新日期：{updated_date}",
+            f"✅ 主线已更新为：{saved['title']}"
+            + (f"\n🔗 {saved['url']}" if saved.get("url") else "")
+            + f"\n🕒 更新日期：{updated_date}"
+            + mail_suffix,
             disable_web_page_preview=True,
         )
         return
@@ -948,6 +983,31 @@ def _save_mainline_from_text(raw_text: str) -> dict[str, str]:
     return save_mainline(title=cleaned, url=None, now=now_sg())
 
 
+async def _update_mainline_and_notify(raw_text: str) -> tuple[dict[str, str], dict]:
+    """Save new mainline and send SMTP email notification (failures never affect mainline save)."""
+    prev = load_mainline() or {}
+    old_title = (prev.get("title") or "").strip() or "（无）"
+    saved = _save_mainline_from_text(raw_text)
+    try:
+        mail_res = await asyncio.to_thread(
+            send_mainline_update_email,
+            old_title=old_title,
+            new_title=saved["title"],
+            url=saved.get("url", ""),
+            updated_at=saved["updated_at"],
+        )
+    except Exception as e:
+        err_type = type(e).__name__
+        logger.error("Unexpected error in mainline email notification (%s).", err_type)
+        mail_res = {
+            "ok": False,
+            "status": "failed",
+            "error_type": err_type,
+            "notice": f"邮件通知发送失败（{err_type}），主线已正常更新",
+        }
+    return saved, mail_res
+
+
 @require_authorized
 async def mainline_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """View or update current learning mainline: /mainline [new title [url]]."""
@@ -966,10 +1026,14 @@ async def mainline_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.message.reply_text("\n".join(lines), disable_web_page_preview=True)
         return
 
-    saved = _save_mainline_from_text(raw_args)
+    saved, mail_res = await _update_mainline_and_notify(raw_args)
     updated_date = saved["updated_at"][:10]
+    mail_suffix = format_mainline_email_reply_suffix(mail_res)
     await update.message.reply_text(
-        f"✅ 主线已更新：{saved['title']}" + (f"\n🔗 {saved['url']}" if saved.get("url") else "") + f"\n🕒 更新日期：{updated_date}",
+        f"✅ 主线已更新：{saved['title']}"
+        + (f"\n🔗 {saved['url']}" if saved.get("url") else "")
+        + f"\n🕒 更新日期：{updated_date}"
+        + mail_suffix,
         disable_web_page_preview=True,
     )
 
