@@ -11,6 +11,7 @@ Decouples mobile delivery from Google Drive sync:
 
 from __future__ import annotations
 
+import ast
 import datetime
 import difflib
 import hashlib
@@ -46,6 +47,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_LEN = 4096
+CARD_PUSH_MAX_LEN = 800
 RATE_LIMIT_WINDOW_SEC = 600  # 10 minutes
 RATE_LIMIT_MAX_SINGLE = 3
 QUIET_HOURS_START = 23  # 23:00 Asia/Singapore
@@ -514,31 +516,158 @@ def _one_sentence(text: str, max_chars: int = 160) -> str:
     return clean
 
 
+def _parse_structured_value(value: Any) -> Any:
+    """Parse stringified Python dict/list via ast.literal_eval; return original on failure."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        return value
+    if not isinstance(value, str):
+        return str(value)
+    s = value.strip()
+    if not s:
+        return ""
+    if (s.startswith("{") and "}" in s) or (s.startswith("[") and "]" in s):
+        try:
+            parsed = ast.literal_eval(s)
+            if isinstance(parsed, (dict, list, tuple)):
+                return parsed
+        except (ValueError, SyntaxError):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except Exception:
+                pass
+    return s
+
+
+def _sanitize_unparsed_text(text: str, max_chars: int = 260) -> str:
+    """Fallback plain-text sanitizer when ast.literal_eval fails on malformed dict strings."""
+    cleaned = re.sub(r"['\"]?timestamp['\"]?\s*:\s*[^,}\]]*,?\s*", "", text, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("{'", "").replace('{"', "").replace("'}", "").replace('"}', "")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1] + "…"
+    return cleaned
+
+
+def _format_concept_item(item: Any) -> str:
+    parsed = _parse_structured_value(item)
+    if isinstance(parsed, dict):
+        name = str(parsed.get("concept") or parsed.get("title") or parsed.get("name") or "").strip()
+        explanation = str(
+            parsed.get("explanation") or parsed.get("summary") or parsed.get("content") or parsed.get("description") or ""
+        ).strip()
+        if name and explanation:
+            return f"{name}：{explanation}"
+        if name or explanation:
+            return name or explanation
+        parts = [
+            str(v).strip()
+            for k, v in parsed.items()
+            if str(k).lower() != "timestamp" and v is not None and str(v).strip()
+        ]
+        return "；".join(parts)
+    if isinstance(parsed, (list, tuple)):
+        sub = [_format_concept_item(x) for x in parsed]
+        return "；".join(x for x in sub if x)
+    text = str(parsed).strip()
+    if "{'" in text or '{"' in text or "timestamp" in text.lower():
+        return _sanitize_unparsed_text(text)
+    return " ".join(text.split())
+
+
+def _render_core_concepts(value: Any, max_items: int = 3, max_chars: int = 320) -> str:
+    parsed = _parse_structured_value(value)
+    if isinstance(parsed, (list, tuple)):
+        items = [_format_concept_item(x) for x in parsed]
+        items = [x for x in items if x][:max_items]
+        joined = "\n".join(f"• {x}" for x in items) if len(items) > 1 else (items[0] if items else "")
+    elif isinstance(parsed, dict):
+        joined = _format_concept_item(parsed)
+    else:
+        raw = str(parsed).strip()
+        if "{'" in raw or '{"' in raw or "timestamp" in raw.lower():
+            joined = _sanitize_unparsed_text(raw, max_chars=max_chars)
+        else:
+            joined = " ".join(raw.split())
+    if len(joined) > max_chars:
+        return joined[: max_chars - 1] + "…"
+    return joined
+
+
+def _render_action_sop(value: Any, max_lines: int = 4, max_chars: int = 320) -> str:
+    parsed = _parse_structured_value(value)
+    lines: list[str] = []
+    if isinstance(parsed, dict):
+        if_trigger = str(parsed.get("if_trigger") or "").strip()
+        then_steps = parsed.get("then_checklist")
+        else_fallback = str(parsed.get("else_fallback") or "").strip()
+        if if_trigger or then_steps or else_fallback:
+            if if_trigger:
+                lines.append(f"IF：{if_trigger}")
+            if isinstance(then_steps, (list, tuple)):
+                for step in then_steps[:3]:
+                    s = _format_concept_item(step)
+                    if s:
+                        lines.append(f"• {s}")
+            elif isinstance(then_steps, str) and then_steps.strip():
+                lines.append(f"THEN：{then_steps.strip()}")
+            if else_fallback:
+                lines.append(f"ELSE：{else_fallback}")
+        else:
+            for k, v in parsed.items():
+                if str(k).lower() == "timestamp":
+                    continue
+                rendered = _format_concept_item(v)
+                if rendered:
+                    lines.append(f"{k}：{rendered}")
+    elif isinstance(parsed, (list, tuple)):
+        for item in parsed:
+            rendered = _format_concept_item(item)
+            if rendered:
+                lines.append(f"• {rendered}")
+    else:
+        raw = str(parsed).strip()
+        if "{'" in raw or '{"' in raw or "timestamp" in raw.lower():
+            raw = _sanitize_unparsed_text(raw, max_chars=max_chars)
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+
+    joined = "\n".join(lines[:max_lines])
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 1] + "…"
+    return joined
+
+
 def build_card_push_message(file_path: str, card_data: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
-    """Format the mobile summary message + inline keyboard markup."""
-    info = _extract_card_summary_from_file(file_path) if not card_data else {
-        "title": str(card_data.get("title") or os.path.splitext(os.path.basename(file_path))[0]).strip(),
-        "category": str(card_data.get("category") or "知识卡片").strip(),
-        "core_concepts": str(card_data.get("core_concepts") or card_data.get("summary") or "").strip(),
-        "action_sop": str(card_data.get("action_sop") or card_data.get("if_then") or "").strip(),
-    }
+    """Format the mobile summary message + inline keyboard markup (<= 800 chars, plain text)."""
+    if not card_data:
+        info: dict[str, Any] = _extract_card_summary_from_file(file_path)
+    else:
+        info = {
+            "title": str(card_data.get("title") or os.path.splitext(os.path.basename(file_path))[0]).strip(),
+            "category": str(card_data.get("category") or "知识卡片").strip(),
+            "core_concepts": card_data.get("core_concepts") if card_data.get("core_concepts") is not None else (card_data.get("summary") or ""),
+            "action_sop": card_data.get("action_sop") if card_data.get("action_sop") is not None else (card_data.get("if_then") or ""),
+        }
 
     title = info["title"]
     category = info["category"] or "知识卡片"
-    concept_line = _one_sentence(info["core_concepts"]) or "已入库，点击下方查看全文。"
-    sop_lines = _truncate_lines(info["action_sop"], max_lines=3)
+    concept_text = _render_core_concepts(info["core_concepts"]) or "已入库，点击下方查看全文。"
+    sop_lines = _render_action_sop(info["action_sop"], max_lines=4)
 
     lines = [
         f"🆕 新卡片 · {category}",
         f"《{title}》",
-        f"💡 {concept_line}",
+        f"💡 {concept_text}",
     ]
     if sop_lines:
         lines.append(f"🛠️ {sop_lines}")
 
     text = "\n".join(lines)
-    if len(text) > TELEGRAM_MAX_LEN - 100:
-        text = text[: TELEGRAM_MAX_LEN - 101] + "…"
+    if len(text) > CARD_PUSH_MAX_LEN:
+        text = text[: CARD_PUSH_MAX_LEN - 1] + "…"
 
     cid = compute_card_id(file_path)
     reply_markup = {

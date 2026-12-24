@@ -636,3 +636,19 @@ Douyin web pages permanently embed an invisible background anti-fraud iframe (`i
 
 ### 🟩 Verified Solution
 Iterate `document.querySelectorAll(...)`, explicitly skip elements whose `id` contains `nocaptcha`, and require computed visibility (`rect.width > 0 && rect.height > 0 && display !== 'none' && visibility !== 'hidden' && opacity > 0`) before flagging a CAPTCHA.
+
+---
+
+## 33. Residual Local Pipeline (`ObsidianAIBrain.vbs`) & Raw Dict Leak in Card Push Messages
+
+### 🔴 Symptom
+1. Even after stopping `debugger_bot` and migrating Lightsail's `Obsidian_Organizer/.env` to `@obsidiancrawler_bot`, new knowledge cards were still being pushed to `@SocratesCoach_bot`.
+2. Pushed Telegram card summaries displayed raw Python dict/list literals such as `[{'timestamp': '[01:23]', 'concept': ..., 'explanation': ...}]` and `{'if_trigger': ..., 'then_checklist': [...]}`.
+
+### 🔍 Root Cause
+1. **Duplicate Local Pipeline**: A Windows Startup script (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ObsidianAIBrain.vbs`) auto-launched `python.exe src/main.py` locally on every login, loading the local repo `.env` whose `TELEGRAM_BOT_TOKEN` still pointed to `@SocratesCoach_bot`. Legacy `SOCRATES_BOT_TOKEN` variables and code fallbacks (`src/douyin_cleaner/notifier.py`, `lightsail_bot/algo_tamer.py`) plus stale `.env` backups on Lightsail also retained the old bot token.
+2. **Naive `str()` on Structured Fields**: `build_card_push_message()` in `src/telegram_notify.py` called `str(card_data.get("core_concepts"))` and `str(card_data.get("action_sop"))` directly on Feynman-Juicer's structured `list[dict]` / `dict` payloads instead of rendering them item-by-item as plain text.
+
+### 🟩 Verified Solution
+1. **Single-Instance Pipeline on Lightsail**: Killed the local `src/main.py` process and deleted `ObsidianAIBrain.vbs` from Windows Startup (keeping only local Douyin sampling `ObsidianDouyinFeedSampler`). Replaced all remaining `@SocratesCoach_bot` `TELEGRAM_BOT_TOKEN` entries across local and Lightsail `.env` files with `@obsidiancrawler_bot`, deleted all `SOCRATES_BOT_TOKEN` variables and code fallbacks, and restarted `telegram_bot` and `obsidian_organizer` on Lightsail.
+2. **Structured Plain-Text Card Rendering**: Added `_parse_structured_value` (`ast.literal_eval` for stringified dicts with plain-text fallback), `_render_core_concepts`, and `_render_action_sop` in `src/telegram_notify.py`, capped total push message length to 800 chars, and added unit tests asserting neither `"{'"` nor `"timestamp"` appears in formatted output.

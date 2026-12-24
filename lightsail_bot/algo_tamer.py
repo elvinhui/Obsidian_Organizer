@@ -82,7 +82,7 @@ def send_telegram_photo(photo_path, caption=""):
         if not os.getenv("TELEGRAM_BOT_TOKEN"):
             load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
             
-        token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("SOCRATES_BOT_TOKEN")
+        token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
             logger.error("未找到 Telegram Bot Token。")
             return
@@ -108,7 +108,7 @@ def send_telegram_message(text):
         if not os.getenv("TELEGRAM_BOT_TOKEN"):
             load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
             
-        token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("SOCRATES_BOT_TOKEN")
+        token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
             logger.error("No Telegram token found.")
             return

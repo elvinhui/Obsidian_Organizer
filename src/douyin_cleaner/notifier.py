@@ -18,7 +18,7 @@ def load_telegram_config() -> tuple[Optional[str], Optional[int]]:
         lightsail_env = os.path.join(current_dir, "..", "..", "lightsail_bot", ".env")
         if os.path.exists(lightsail_env):
             load_dotenv(lightsail_env)
-            token = token or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("SOCRATES_BOT_TOKEN")
+            token = token or os.getenv("TELEGRAM_BOT_TOKEN")
             chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID")
 
     int_chat_id = None

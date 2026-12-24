@@ -274,3 +274,70 @@ def test_card_full_callback_uses_recorded_path_first(monkeypatch, tmp_path):
     assert len(sent_docs) == 1
     assert sent_docs[0][0] == "custom_filename_trigger.md"
     assert "正文内容" in sent_docs[0][1]
+
+
+def test_build_card_push_message_formats_structured_dicts_and_stringified_dicts(tmp_path):
+    card_path = tmp_path / "深度工作触发器.md"
+    card_path.write_text("# 深度工作触发器\n正文", encoding="utf-8")
+
+    # 1. Native Python list[dict] + dict (Feynman-Juicer output shape)
+    native_data = {
+        "title": "深度工作触发器",
+        "category": "效率",
+        "core_concepts": [
+            {
+                "timestamp": "[01:23]",
+                "concept": "注意力残留",
+                "explanation": "频繁切换任务会导致认知带宽持续损耗。",
+            },
+            {
+                "timestamp": "[04:56]",
+                "concept": "微启动",
+                "explanation": "用小于5秒的物理动作绕过大脑阻力。",
+            },
+        ],
+        "action_sop": {
+            "if_trigger": "坐在电脑前发呆超过5分钟",
+            "then_checklist": [
+                "第1步：手机扔到客厅",
+                "第2步：打开编辑器写一行注释",
+                "第3步：计时25分钟做完即停",
+            ],
+            "else_fallback": "合上电脑散步10分钟",
+        },
+    }
+    text1, markup1 = tn.build_card_push_message(str(card_path), card_data=native_data)
+    assert "{'" not in text1
+    assert "timestamp" not in text1.lower()
+    assert "注意力残留：频繁切换任务会导致认知带宽持续损耗。" in text1
+    assert "微启动：用小于5秒的物理动作绕过大脑阻力。" in text1
+    assert "IF：坐在电脑前发呆超过5分钟" in text1
+    assert "第1步：手机扔到客厅" in text1
+    assert len(text1) <= 800
+    assert len(markup1["inline_keyboard"][0]) == 3
+
+    # 2. Stringified Python dict/list (parsed via ast.literal_eval)
+    stringified_data = {
+        "title": "深度工作触发器",
+        "category": "效率",
+        "core_concepts": repr(native_data["core_concepts"]),
+        "action_sop": repr(native_data["action_sop"]),
+    }
+    text2, _ = tn.build_card_push_message(str(card_path), card_data=stringified_data)
+    assert "{'" not in text2
+    assert "timestamp" not in text2.lower()
+    assert "注意力残留：频繁切换任务会导致认知带宽持续损耗。" in text2
+    assert "IF：坐在电脑前发呆超过5分钟" in text2
+    assert len(text2) <= 800
+
+    # 3. Malformed/truncated stringified dict (ast.literal_eval fails -> sanitized plain text, <= 800 chars)
+    malformed_data = {
+        "title": "异常格式卡片",
+        "category": "测试",
+        "core_concepts": "[{'timestamp': '[00:12]', 'concept': '残缺概念', 'explanation': '" + ("很长的解释" * 200),
+        "action_sop": "{'if_trigger': '触发条件', 'then_checklist': ['动作一'" + ("补充说明" * 200),
+    }
+    text3, _ = tn.build_card_push_message(str(card_path), card_data=malformed_data)
+    assert "{'" not in text3
+    assert "timestamp" not in text3.lower()
+    assert len(text3) <= 800
