@@ -476,10 +476,10 @@ def main():
     start_pipeline_in_background()
     
     # (Telegram bots are now running separately on Lightsail)
-    # 4. Start Unified FastAPI Server (Port 8888)
-    logger.info("🚀 Starting Unified AuraMemory & LAAP Server on port 8888...")
+    # 4. Start Unified FastAPI Server (Port 8888, localhost-only)
+    logger.info("🚀 Starting Unified AuraMemory & LAAP Server on 127.0.0.1:8888...")
     try:
-        uvicorn.run(laap_app, host="0.0.0.0", port=8888, log_level="info")
+        uvicorn.run(laap_app, host="127.0.0.1", port=8888, log_level="info")
     finally:
         aura_engine.stop()
 
