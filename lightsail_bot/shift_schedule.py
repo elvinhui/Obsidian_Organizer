@@ -48,6 +48,12 @@ DEFAULT_PUSH_TIME_BY_SHIFT: dict[str, str] = {
 DEFAULT_FIXED_PUSH_TIME = "07:30"
 
 DEFAULT_SHIFT = "rest"
+DEFAULT_SHIFT_CYCLE: dict[str, Any] = {
+    "anchor_date": "2027-01-01",
+    "cycle_days": 28,
+    "early_days": (1, 2, 3, 6, 7),
+    "late_days": (11, 12, 15, 16, 17, 20, 21),
+}
 DEFAULT_SCHEDULE_PATH = os.path.join(BOT_DIR, "shift_schedule.json")
 DEFAULT_MAINLINE_PATH = os.path.join(BOT_DIR, "mainline.json")
 
@@ -109,12 +115,81 @@ def normalize_shift(shift_type: str | None, allow_fixed: bool = False) -> str | 
     return SHIFT_ALIASES.get(cleaned)
 
 
+def _parse_shift_cycle(raw_cycle: Any) -> dict[str, Any] | None:
+    """Validate and normalize a repeating shift cycle configuration."""
+    if not isinstance(raw_cycle, dict):
+        return None
+    raw_anchor = raw_cycle.get("anchor_date")
+    if not isinstance(raw_anchor, str):
+        return None
+    try:
+        anchor_str = datetime.date.fromisoformat(raw_anchor.strip()).isoformat()
+    except ValueError:
+        return None
+
+    raw_days = raw_cycle.get("cycle_days", 28)
+    try:
+        cycle_days = int(raw_days)
+    except (TypeError, ValueError):
+        return None
+    if cycle_days <= 0:
+        return None
+
+    def _parse_day_list(val: Any) -> tuple[int, ...]:
+        if not isinstance(val, (list, tuple, set)):
+            return ()
+        days: list[int] = []
+        for item in val:
+            if isinstance(item, bool):
+                continue
+            try:
+                day_num = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= day_num <= cycle_days and day_num not in days:
+                days.append(day_num)
+        return tuple(sorted(days))
+
+    early_days = _parse_day_list(raw_cycle.get("early_days"))
+    late_days = _parse_day_list(raw_cycle.get("late_days"))
+    return {
+        "anchor_date": anchor_str,
+        "cycle_days": cycle_days,
+        "early_days": early_days,
+        "late_days": late_days,
+    }
+
+
+def resolve_cycle_shift(date_str: str, cycle: dict[str, Any] | None) -> str | None:
+    """Resolve shift from a repeating cycle anchored at cycle['anchor_date'].
+
+    Returns None when cycle is unset/invalid or date_str is before anchor_date.
+    """
+    parsed = _parse_shift_cycle(cycle)
+    if not parsed:
+        return None
+    try:
+        target = datetime.date.fromisoformat(date_str)
+        anchor = datetime.date.fromisoformat(parsed["anchor_date"])
+    except ValueError:
+        return None
+    if target < anchor:
+        return None
+    day_in_cycle = ((target - anchor).days % parsed["cycle_days"]) + 1
+    if day_in_cycle in parsed["early_days"]:
+        return "early"
+    if day_in_cycle in parsed["late_days"]:
+        return "late"
+    return "rest"
+
+
 def load_shift_config(path: str | None = None) -> dict[str, Any]:
     """Load shift_schedule.json with safe fallback to defaults and 'night' -> 'late' compatibility."""
     target = path or DEFAULT_SCHEDULE_PATH
     config: dict[str, Any] = {
         "push_time_by_shift": dict(DEFAULT_PUSH_TIME_BY_SHIFT),
         "default_shift": DEFAULT_SHIFT,
+        "cycle": dict(DEFAULT_SHIFT_CYCLE),
         "dates": {},
     }
     if not os.path.exists(target):
@@ -136,6 +211,13 @@ def load_shift_config(path: str | None = None) -> dict[str, Any]:
             norm_default = normalize_shift(raw.get("default_shift"))
             if norm_default:
                 config["default_shift"] = norm_default
+            if "cycle" in raw:
+                if raw["cycle"] is None:
+                    config["cycle"] = None
+                else:
+                    parsed_cycle = _parse_shift_cycle(raw["cycle"])
+                    if parsed_cycle:
+                        config["cycle"] = parsed_cycle
             dates = raw.get("dates")
             if isinstance(dates, dict):
                 parsed_dates: dict[str, str] = {}
@@ -241,7 +323,7 @@ def resolve_shift_for_date(
     Priority (both modes):
     1. Same-day manual override in shift_overrides (/shift early|late|rest) — expires next day.
     2. If shift_mode == 'fixed': Sat/Sun -> 'rest', Mon..Fri -> 'fixed'.
-    3. If shift_mode == 'rotating': dates config > default_shift.
+    3. If shift_mode == 'rotating': dates config > repeating cycle > default_shift.
     """
     override = normalize_shift(store.get_shift_override(date_str), allow_fixed=True)
     if override:
@@ -256,6 +338,10 @@ def resolve_shift_for_date(
     date_shift = normalize_shift((cfg.get("dates") or {}).get(date_str))
     if date_shift:
         return date_shift
+
+    cycle_shift = resolve_cycle_shift(date_str, cfg.get("cycle"))
+    if cycle_shift:
+        return cycle_shift
 
     default_shift = normalize_shift(cfg.get("default_shift", DEFAULT_SHIFT))
     return default_shift or DEFAULT_SHIFT

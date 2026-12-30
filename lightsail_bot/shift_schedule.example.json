@@ -5,7 +5,14 @@
     "rest": "10:00"
   },
   "default_shift": "rest",
+  "cycle": {
+    "anchor_date": "2027-01-01",
+    "cycle_days": 28,
+    "early_days": [1, 2, 3, 6, 7],
+    "late_days": [11, 12, 15, 16, 17, 20, 21]
+  },
   "dates": {
-    "2026-12-16": "late"
+    "2026-12-30": "rest",
+    "2026-12-31": "rest"
   }
 }

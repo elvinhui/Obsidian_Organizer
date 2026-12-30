@@ -11,6 +11,7 @@ from habit_store import SG_TZ, HabitStore
 from shift_schedule import (
     DEFAULT_FIXED_PUSH_TIME,
     DEFAULT_PUSH_TIME_BY_SHIFT,
+    DEFAULT_SHIFT_CYCLE,
     VALID_SHIFTS,
     build_daily_card_text,
     get_fixed_push_time,
@@ -20,6 +21,7 @@ from shift_schedule import (
     load_mainline,
     load_shift_config,
     normalize_shift,
+    resolve_cycle_shift,
     resolve_shift_for_date,
     save_mainline,
     should_send_daily_push,
@@ -340,3 +342,61 @@ def test_switch_mode_preserves_anti_ignore_cadence_state(tmp_path):
     info = get_next_push_info(store, now=datetime.datetime(2026, 12, 18, 9, 0, tzinfo=SG_TZ))
     assert info["status"] == "paused"
     assert info["next_date"] is None
+
+
+def test_28_day_repeating_shift_cycle_and_pre_anchor_rest(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    # Default config loaded when shift_schedule.json does not exist uses DEFAULT_SHIFT_CYCLE
+    cfg = load_shift_config(str(tmp_path / "missing_schedule.json"))
+    assert cfg["cycle"] == DEFAULT_SHIFT_CYCLE
+
+    # Pre-anchor dates (before 2027-01-01) -> rest
+    assert resolve_cycle_shift("2026-12-30", cfg["cycle"]) is None
+    assert resolve_cycle_shift("2026-12-31", cfg["cycle"]) is None
+    assert resolve_shift_for_date("2026-12-30", store, cfg) == "rest"
+    assert resolve_shift_for_date("2026-12-31", store, cfg) == "rest"
+
+    # Key dates in first cycle and start of second cycle
+    assert resolve_shift_for_date("2027-01-01", store, cfg) == "early"
+    assert resolve_shift_for_date("2027-01-04", store, cfg) == "rest"
+    assert resolve_shift_for_date("2027-01-11", store, cfg) == "late"
+    assert resolve_shift_for_date("2027-01-29", store, cfg) == "early"
+
+    # Exhaustive check across full 28-day cycle (2027-01-01 .. 2027-01-28) + next cycle start
+    expected_early = {1, 2, 3, 6, 7}
+    expected_late = {11, 12, 15, 16, 17, 20, 21}
+    anchor = datetime.date(2027, 1, 1)
+    for offset in range(35):
+        d = anchor + datetime.timedelta(days=offset)
+        day_num = (offset % 28) + 1
+        expected = "early" if day_num in expected_early else ("late" if day_num in expected_late else "rest")
+        assert resolve_shift_for_date(d.isoformat(), store, cfg) == expected, f"Mismatch on {d} (day {day_num})"
+
+    # Push times unchanged: early 06:30, late 16:00, rest 10:00
+    assert get_push_time_str("early", cfg, store=store) == "06:30"
+    assert get_push_time_str("late", cfg, store=store) == "16:00"
+    assert get_push_time_str("rest", cfg, store=store) == "10:00"
+
+    # Priority: /shift override > dates > cycle
+    store.set_shift_override("2027-01-01", "rest")
+    assert resolve_shift_for_date("2027-01-01", store, cfg) == "rest"
+    assert resolve_shift_for_date("2027-01-02", store, cfg) == "early"
+
+
+def test_next_push_info_transition_into_2027_cycle(tmp_path):
+    store = HabitStore(str(tmp_path / "habit.db"))
+    cfg = load_shift_config(str(tmp_path / "missing_schedule.json"))
+
+    # On 2026-12-30 after 10:00 push sent -> next is 2026-12-31 rest 10:00
+    store.record_push_sent("2026-12-30", "rest", now=datetime.datetime(2026, 12, 30, 10, 5, tzinfo=SG_TZ))
+    info_dec30 = get_next_push_info(store, now=datetime.datetime(2026, 12, 30, 10, 35, tzinfo=SG_TZ), config=cfg)
+    assert info_dec30["next_date"] == "2026-12-31"
+    assert info_dec30["next_shift"] == "rest"
+    assert info_dec30["next_time"] == "10:00"
+
+    # On 2026-12-31 after 10:00 push sent -> next is 2027-01-01 early 06:30
+    store.record_push_sent("2026-12-31", "rest", now=datetime.datetime(2026, 12, 31, 10, 5, tzinfo=SG_TZ))
+    info_dec31 = get_next_push_info(store, now=datetime.datetime(2026, 12, 31, 10, 35, tzinfo=SG_TZ), config=cfg)
+    assert info_dec31["next_date"] == "2027-01-01"
+    assert info_dec31["next_shift"] == "early"
+    assert info_dec31["next_time"] == "06:30"
