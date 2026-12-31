@@ -652,3 +652,16 @@ Iterate `document.querySelectorAll(...)`, explicitly skip elements whose `id` co
 ### 🟩 Verified Solution
 1. **Single-Instance Pipeline on Lightsail**: Killed the local `src/main.py` process and deleted `ObsidianAIBrain.vbs` from Windows Startup (keeping only local Douyin sampling `ObsidianDouyinFeedSampler`). Replaced all remaining `@SocratesCoach_bot` `TELEGRAM_BOT_TOKEN` entries across local and Lightsail `.env` files with `@obsidiancrawler_bot`, deleted all `SOCRATES_BOT_TOKEN` variables and code fallbacks, and restarted `telegram_bot` and `obsidian_organizer` on Lightsail.
 2. **Structured Plain-Text Card Rendering**: Added `_parse_structured_value` (`ast.literal_eval` for stringified dicts with plain-text fallback), `_render_core_concepts`, and `_render_action_sop` in `src/telegram_notify.py`, capped total push message length to 800 chars, and added unit tests asserting neither `"{'"` nor `"timestamp"` appears in formatted output.
+
+---
+
+## 34. Linux Virtualenv `os.path.realpath()` Symlink Collision Between Separate Venvs
+
+### 🔴 Symptom
+`_resolve_card_pipeline_python()` in `lightsail_bot/telegram_bot.py` returned `None` on Lightsail even though `/home/ubuntu/Obsidian_Organizer/venv/bin/python` existed and was distinct from `/home/ubuntu/Obsidian_Organizer/lightsail_bot/venv/bin/python`.
+
+### 🔍 Root Cause
+On Linux, Python `venv` executables are symlinks to the same base interpreter (`/usr/bin/python3.12`). Comparing `os.path.realpath(cand) != os.path.realpath(sys.executable)` dereferenced both symlinks to `/usr/bin/python3.12` and falsely treated two separate virtual environments (with completely different `site-packages`) as identical.
+
+### 🟩 Verified Solution
+Compare `os.path.normcase(os.path.abspath(cand)) != os.path.normcase(os.path.abspath(sys.executable))` without dereferencing symlinks so distinct virtualenvs are detected accurately.

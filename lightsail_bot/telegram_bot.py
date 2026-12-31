@@ -1697,14 +1697,18 @@ def _lookup_pushed_card_by_url(url: str) -> dict | None:
 
 
 def _resolve_card_pipeline_python() -> str | None:
-    """Return main project venv python if present and distinct from current interpreter."""
+    """Return main project venv python if present and distinct from current interpreter.
+
+    Note: Use abspath (NOT realpath) because separate Linux venvs symlink to the same
+    system /usr/bin/python3.x binary while having completely different site-packages.
+    """
     candidates = [
         os.path.join(_REPO_ROOT, "venv", "bin", "python"),
         os.path.join(_REPO_ROOT, "venv", "Scripts", "python.exe"),
     ]
-    cur_real = os.path.realpath(sys.executable)
+    cur_abs = os.path.normcase(os.path.abspath(sys.executable))
     for cand in candidates:
-        if os.path.isfile(cand) and os.path.realpath(cand) != cur_real:
+        if os.path.isfile(cand) and os.path.normcase(os.path.abspath(cand)) != cur_abs:
             return cand
     return None
 
