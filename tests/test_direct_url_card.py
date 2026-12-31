@@ -1,0 +1,222 @@
+"""Tests for Task A: direct URL-to-card generation & immediate Telegram push."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import os
+import sys
+
+import pytest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+BOT_DIR = os.path.join(REPO_ROOT, "lightsail_bot")
+SRC_DIR = os.path.join(REPO_ROOT, "src")
+for p in (REPO_ROOT, BOT_DIR, SRC_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_FOR_PYTEST_ONLY")
+os.environ.setdefault("GEMINI_API_KEY", "test-gemini-key")
+os.environ.setdefault("TELEGRAM_CHAT_ID", "111222")
+
+import telegram_bot as tb  # noqa: E402
+from src import telegram_notify as tn  # noqa: E402
+from src import url_card_service as ucs  # noqa: E402
+
+
+class FakeMessage:
+    def __init__(self, text: str):
+        self.text = text
+        self.replies: list[str] = []
+
+    async def reply_text(self, text: str, **kwargs):
+        self.replies.append(text)
+
+
+class FakeChat:
+    def __init__(self, chat_id: int = 111222):
+        self.id = chat_id
+
+
+class FakeUpdate:
+    def __init__(self, text: str, chat_id: int = 111222):
+        self.message = FakeMessage(text)
+        self.effective_chat = FakeChat(chat_id)
+        self.effective_user = None
+
+
+class FakeContext:
+    def __init__(self):
+        self.user_data: dict = {}
+        self.bot_data: dict = {}
+
+
+def _setup_authorized(monkeypatch, chat_id: int = 111222):
+    monkeypatch.setattr(tb, "get_allowed_chat_ids", lambda: {chat_id})
+    monkeypatch.setattr(tb, "_is_quiz_inflight", lambda cid: False)
+
+    async def _no_oq(cid, ctx):
+        return None
+
+    monkeypatch.setattr(tb, "_get_active_answering_oq", _no_oq)
+
+
+def test_douyin_share_copy_triggers_direct_card_pipeline(monkeypatch, tmp_path):
+    """Douyin share copy with embedded short URL goes straight to card generation (not classify_and_save)."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+
+    classify_calls: list[str] = []
+    pipeline_calls: list[tuple[str, int]] = []
+
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_calls.append(t) or "认知提升.md")
+    monkeypatch.setattr(
+        tb,
+        "_generate_and_push_url_card",
+        lambda url, cid: (pipeline_calls.append((url, cid)) or {"status": "pushed", "title": "反拖延启动法", "file_path": "/tmp/a.md"}),
+    )
+
+    douyin_msg = "4.82 复制打开抖音，看看【某某的作品】如何5秒启动不拖延 https://v.douyin.com/iRNBho6u/ 07/14 r@E.oD"
+    upd = FakeUpdate(douyin_msg)
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert pipeline_calls == [("https://v.douyin.com/iRNBho6u/", 111222)]
+    assert classify_calls == []
+    assert any("正在做卡片" in r for r in upd.message.replies)
+
+
+def test_plain_url_triggers_direct_card_and_pushes_in_quiet_hours(monkeypatch, tmp_path):
+    """Pure URL generates card and pushes via telegram_notify even at 02:30 SGT (quiet hours bypassed)."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_FOR_PYTEST_ONLY")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111222")
+
+    card_file = tmp_path / "深度工作法.md"
+    card_file.write_text("# 深度工作法\n\n## 核心概念\n专注产生复利。\n", encoding="utf-8")
+
+    sent_payloads: list[dict] = []
+
+    def fake_send_msg(token, chat_id, text, reply_markup=None):
+        sent_payloads.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+        return True
+
+    monkeypatch.setattr(tn, "_send_telegram_message", fake_send_msg)
+    monkeypatch.setattr(
+        ucs,
+        "generate_card_for_url",
+        lambda url, skills_dir=None: {
+            "file_path": str(card_file),
+            "title": "深度工作法",
+            "card_data": {
+                "title": "深度工作法",
+                "category": "效率",
+                "core_concepts": "深度专注 90 分钟块。",
+                "action_sop": {"if_trigger": "开始写代码前", "then_checklist": ["关闭手机通知"]},
+            },
+            "source_url": url,
+        },
+    )
+
+    quiet_time = datetime.datetime(2026, 12, 31, 2, 30, tzinfo=tn.SG_TZ)
+    store = tn.PushedCardStore(db_path)
+
+    classify_calls: list[str] = []
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_calls.append(t) or "认知提升.md")
+    monkeypatch.setattr(
+        tb,
+        "_generate_and_push_url_card",
+        lambda url, cid: ucs.generate_and_push_card_for_url(url, store=store, chat_id=cid, now=quiet_time),
+    )
+
+    upd = FakeUpdate("https://example.com/deep-work?utm_source=twitter")
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert classify_calls == []
+    assert any("正在做卡片" in r for r in upd.message.replies)
+    assert len(sent_payloads) == 1
+    assert "深度工作法" in sent_payloads[0]["text"]
+    buttons = sent_payloads[0]["reply_markup"]["inline_keyboard"][0]
+    cb_data = [b["callback_data"] for b in buttons]
+    assert any(c.startswith("card:read:") for c in cb_data)
+    assert any(c.startswith("card:full:") for c in cb_data)
+    assert any(c.startswith("card:quiz:") for c in cb_data)
+    # Must NOT have been deferred
+    assert store.get_deferred_cards() == []
+
+
+def test_duplicate_url_replies_already_generated_without_regenerating(monkeypatch, tmp_path):
+    """Sending an already-pushed URL replies '这张卡出过了' + original title, without regenerating or pushing."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+
+    store = tn.PushedCardStore(db_path)
+    orig_file = tmp_path / "战胜拖延的无痛启动法.md"
+    orig_file.write_text("# 战胜拖延的无痛启动法\n\n正文内容足够长用于测试去重逻辑。\n", encoding="utf-8")
+    store.mark_pushed(
+        str(orig_file),
+        content_hash="abc12345",
+        title="战胜拖延的无痛启动法",
+        source_url=tn.normalize_source_url("https://v.douyin.com/JpcBf6Skzvc/"),
+    )
+
+    gen_called = []
+    classify_called = []
+    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid: gen_called.append(url))
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_called.append(t))
+
+    # Send same URL embedded in Douyin share text (with tracking param)
+    upd = FakeUpdate("复制打开抖音 https://v.douyin.com/JpcBf6Skzvc?utm_source=share")
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert gen_called == []
+    assert classify_called == []
+    assert len(upd.message.replies) == 1
+    assert "这张卡出过了" in upd.message.replies[0]
+    assert "战胜拖延的无痛启动法" in upd.message.replies[0]
+
+
+def test_generation_failure_replies_reason_and_falls_back_to_classify_and_save(monkeypatch, tmp_path):
+    """When card generation fails, bot replies with reason and falls back to classify_and_save."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+
+    classify_calls: list[str] = []
+
+    def fake_fail(url, cid):
+        raise RuntimeError("音频提取失败：视频不可访问")
+
+    monkeypatch.setattr(tb, "_generate_and_push_url_card", fake_fail)
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_calls.append(t) or "AI.md")
+
+    msg = "快看这个视频 https://v.douyin.com/broken123/"
+    upd = FakeUpdate(msg)
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert classify_calls == [msg]
+    assert any("正在做卡片" in r for r in upd.message.replies)
+    assert any("制卡失败" in r and "视频不可访问" in r and "AI.md" in r for r in upd.message.replies)
+
+
+def test_plain_text_without_url_keeps_classify_and_save(monkeypatch, tmp_path):
+    """Plain text with no URL continues using classify_and_save unchanged."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+
+    gen_called = []
+    classify_called = []
+    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid: gen_called.append(url))
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_called.append(t) or "认知提升.md")
+
+    upd = FakeUpdate("今天悟到一个复盘原则：先记录事实，再做归因。")
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert gen_called == []
+    assert classify_called == ["今天悟到一个复盘原则：先记录事实，再做归因。"]
+    assert any("认知提升.md" in r for r in upd.message.replies)

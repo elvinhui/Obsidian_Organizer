@@ -1256,3 +1256,133 @@ class HabitStore:
                 (iso_week,),
             ).fetchone()
         return dict(row) if row else None
+
+    def get_weekly_laap_metrics(self, ref_date: datetime.date | None = None) -> dict[str, Any]:
+        """Compute weekly LAAP evaluation metrics strictly from existing habit.db tables (no prediction, no new capture).
+
+        Returns:
+            responded_days: int (0..7)
+            ignored_days: int (0..7)
+            cards_read: int (>=0)
+            quiz_answered: int (>=0)
+            quiz_correct: None (no right/wrong grading column exists in habit.db)
+        """
+        target = ref_date or now_sg().date()
+        week_dates = self.get_week_dates(target)
+        start_str = week_dates[0].strftime("%Y-%m-%d")
+        end_str = week_dates[-1].strftime("%Y-%m-%d")
+
+        responded_dates: set[str] = set()
+        ignored_days = 0
+        cards_read = 0
+        quiz_answered = 0
+
+        try:
+            with self._connect() as conn:
+                for r in conn.execute(
+                    "SELECT DISTINCT date FROM habit_events WHERE date >= ? AND date <= ?",
+                    (start_str, end_str),
+                ).fetchall():
+                    if r["date"]:
+                        responded_dates.add(r["date"])
+
+                for r in conn.execute(
+                    "SELECT DISTINCT date FROM push_log WHERE date >= ? AND date <= ? AND responded_at IS NOT NULL",
+                    (start_str, end_str),
+                ).fetchall():
+                    if r["date"]:
+                        responded_dates.add(r["date"])
+
+                ign_row = conn.execute(
+                    "SELECT COUNT(DISTINCT date) AS cnt FROM push_log WHERE date >= ? AND date <= ? AND ignored = 1",
+                    (start_str, end_str),
+                ).fetchone()
+                ignored_days = int(ign_row["cnt"]) if ign_row and ign_row["cnt"] is not None else 0
+
+                try:
+                    cr_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt FROM card_reads
+                        WHERE substr(read_at, 1, 10) >= ? AND substr(read_at, 1, 10) <= ?
+                        """,
+                        (start_str, end_str),
+                    ).fetchone()
+                    cards_read = int(cr_row["cnt"]) if cr_row and cr_row["cnt"] is not None else 0
+                except sqlite3.OperationalError:
+                    cards_read = 0
+
+                try:
+                    oq_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt FROM oq_index
+                        WHERE status = '已回答'
+                          AND substr(updated_at, 1, 10) >= ? AND substr(updated_at, 1, 10) <= ?
+                        """,
+                        (start_str, end_str),
+                    ).fetchone()
+                    quiz_answered = int(oq_row["cnt"]) if oq_row and oq_row["cnt"] is not None else 0
+                except sqlite3.OperationalError:
+                    quiz_answered = 0
+        except Exception:
+            pass
+
+        return {
+            "start_date": start_str,
+            "end_date": end_str,
+            "responded_days": min(7, len(responded_dates)),
+            "ignored_days": ignored_days,
+            "cards_read": cards_read,
+            "quiz_answered": quiz_answered,
+            "quiz_correct": None,
+        }
+
+
+def format_weekly_laap_line(
+    habit_store: HabitStore,
+    screentime_store: Any | None = None,
+    ref_date: datetime.date | None = None,
+    st_summary: dict[str, Any] | None = None,
+) -> str:
+    """Format single-line LAAP weekly evaluation metrics from existing habit.db + screentime.db tables.
+
+    Missing or unavailable values render as 0 or '—', never raising or fabricating numbers.
+    """
+    target = ref_date or now_sg().date()
+    try:
+        hm = habit_store.get_weekly_laap_metrics(target)
+    except Exception:
+        hm = {
+            "responded_days": 0,
+            "ignored_days": 0,
+            "cards_read": 0,
+            "quiz_answered": 0,
+            "quiz_correct": None,
+        }
+
+    st_data = st_summary
+    if st_data is None and screentime_store is not None:
+        try:
+            st_data = screentime_store.get_week_summary(target)
+        except Exception:
+            st_data = None
+
+    if isinstance(st_data, dict):
+        st_days = int(st_data.get("active_days") or 0)
+        has_st = bool(st_data.get("has_data"))
+        dist_str = f"{st_data['distraction_pct']}%" if has_st and st_data.get("distraction_pct") is not None else "—"
+    else:
+        st_days = 0
+        dist_str = "—"
+
+    quiz_ans = int(hm.get("quiz_answered") or 0)
+    quiz_ok = hm.get("quiz_correct")
+    quiz_ok_str = str(quiz_ok) if quiz_ok is not None else "—"
+
+    return (
+        f"• LAAP 评估：响应 {int(hm.get('responded_days') or 0)}/7"
+        f" · 忽略 {int(hm.get('ignored_days') or 0)}天"
+        f" · 屏时上报 {st_days}/7"
+        f" · 分心 {dist_str}"
+        f" · 卡片已读 {int(hm.get('cards_read') or 0)}"
+        f" · 出题 {quiz_ans}/{quiz_ok_str}"
+    )

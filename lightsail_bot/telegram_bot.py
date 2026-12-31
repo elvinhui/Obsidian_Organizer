@@ -42,6 +42,7 @@ from habit_store import (
     HABIT_NAME_BY_ID,
     HabitStore,
     SG_TZ,
+    format_weekly_laap_line,
     normalize_habit_id,
     now_sg,
     today_sg_str,
@@ -80,6 +81,9 @@ from reading_thoughts import (
     parse_single_text_thought,
     parse_single_voice_thought,
 )
+from src.telegram_notify import normalize_source_url
+from src.url_card_service import RESULT_MARKER as URL_CARD_RESULT_MARKER
+from src.url_card_service import extract_url_from_message
 
 # Load environment variables
 load_dotenv()
@@ -929,6 +933,60 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         markup = build_reading_card_prompt_markup(res["book_id"]) if ready else None
         await update.message.reply_text(reply_text, reply_markup=markup)
         return
+
+    extracted_url = extract_url_from_message(text)
+    if extracted_url:
+        existing = await asyncio.to_thread(_lookup_pushed_card_by_url, extracted_url)
+        if existing:
+            existing_title = (existing.get("title") or "").strip() or "已有卡片"
+            await update.message.reply_text(f"这张卡出过了：《{existing_title}》")
+            return
+
+        await update.message.reply_text("⏳ 正在做卡片…")
+        err_reason = ""
+        try:
+            card_res = await asyncio.wait_for(
+                asyncio.to_thread(_generate_and_push_url_card, extracted_url, chat_id),
+                timeout=180.0,
+            )
+            status = (card_res or {}).get("status")
+            if status == "duplicate":
+                dup_title = (card_res.get("title") or "").strip() or "已有卡片"
+                await update.message.reply_text(f"这张卡出过了：《{dup_title}》")
+                return
+            if status == "pushed":
+                return
+            err_reason = str((card_res or {}).get("error") or "未知错误").strip()
+        except asyncio.TimeoutError:
+            logger.error(f"Direct URL card generation timed out after 180s: {extracted_url}")
+            err_reason = "处理超时（超过180秒）"
+        except Exception as e:
+            logger.error(f"Direct URL card generation failed for {extracted_url}: {e}")
+            err_reason = str(e).strip() or e.__class__.__name__
+
+        if len(err_reason) > 120:
+            err_reason = err_reason[:119] + "…"
+
+        # Fallback: classify_and_save so the material is never swallowed
+        try:
+            fallback_cat = await asyncio.wait_for(
+                asyncio.to_thread(classify_and_save, text),
+                timeout=60.0,
+            )
+            if fallback_cat:
+                await update.message.reply_text(
+                    f"⚠️ 制卡失败（{err_reason}），已回退分类入库到 [{fallback_cat}]"
+                )
+            else:
+                await update.message.reply_text(
+                    f"⚠️ 制卡失败（{err_reason}），回退分类入库失败，请检查服务器日志。"
+                )
+        except Exception as fb_err:
+            logger.error(f"Fallback classify_and_save failed after card error: {fb_err}")
+            await update.message.reply_text(
+                f"⚠️ 制卡失败（{err_reason}），回退分类入库也失败：{fb_err}"
+            )
+        return
         
     await update.message.reply_text("⏳ 正在思考如何分类并写入库中...")
     try:
@@ -1579,13 +1637,7 @@ def _extract_title_from_card_message(text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _lookup_pushed_card_path(card_id: str) -> str | None:
-    """Look up recorded real file_path for card_id from pushed_cards SQLite table."""
-    cid = (card_id or "").strip()
-    if not cid:
-        return None
-    import sqlite3
-
+def _get_pushed_cards_db_candidates() -> list[str]:
     default_aura_db = os.path.abspath(
         os.path.join(_BOT_DIR, "..", "src", "aura_memory", "aura_memory.db")
     )
@@ -1595,8 +1647,114 @@ def _lookup_pushed_card_path(card_id: str) -> str | None:
         if val:
             candidate_dbs.append(val)
     candidate_dbs.append(default_aura_db)
+    return candidate_dbs
 
-    for db_path in candidate_dbs:
+
+def _lookup_pushed_card_by_url(url: str) -> dict | None:
+    """Look up an already pushed (or deferred) card by normalized source URL."""
+    norm_url = normalize_source_url(url)
+    if not norm_url:
+        return None
+    import sqlite3
+
+    for db_path in _get_pushed_cards_db_candidates():
+        if not os.path.isfile(db_path):
+            continue
+        try:
+            with sqlite3.connect(db_path, timeout=5.0) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT title, raw_path, file_path, card_id, source_url FROM pushed_cards WHERE source_url = ? LIMIT 1",
+                    (norm_url,),
+                ).fetchone()
+                if row:
+                    title = (row["title"] or "").strip() or os.path.splitext(
+                        os.path.basename(row["raw_path"] or row["file_path"] or "")
+                    )[0]
+                    return {
+                        "title": title,
+                        "file_path": (row["raw_path"] or row["file_path"] or "").strip(),
+                        "card_id": row["card_id"] or "",
+                        "source_url": row["source_url"] or norm_url,
+                    }
+                drow = conn.execute(
+                    "SELECT title, raw_path, file_path, card_id, source_url FROM deferred_cards WHERE source_url = ? LIMIT 1",
+                    (norm_url,),
+                ).fetchone()
+                if drow:
+                    title = (drow["title"] or "").strip() or os.path.splitext(
+                        os.path.basename(drow["raw_path"] or drow["file_path"] or "")
+                    )[0]
+                    return {
+                        "title": title,
+                        "file_path": (drow["raw_path"] or drow["file_path"] or "").strip(),
+                        "card_id": drow["card_id"] or "",
+                        "source_url": drow["source_url"] or norm_url,
+                    }
+        except Exception as e:
+            logger.debug(f"pushed_cards url lookup skipped for {db_path}: {e}")
+    return None
+
+
+def _resolve_card_pipeline_python() -> str | None:
+    """Return main project venv python if present and distinct from current interpreter."""
+    candidates = [
+        os.path.join(_REPO_ROOT, "venv", "bin", "python"),
+        os.path.join(_REPO_ROOT, "venv", "Scripts", "python.exe"),
+    ]
+    cur_real = os.path.realpath(sys.executable)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.path.realpath(cand) != cur_real:
+            return cand
+    return None
+
+
+def _generate_and_push_url_card(url: str, chat_id: int | str) -> dict:
+    """Run direct URL-to-card generation and immediate Telegram push.
+
+    Uses the repo's main venv subprocess when telegram_bot runs in its slim venv
+    (so yt_dlp/fitz/youtube_transcript_api/tenacity are available), otherwise runs in-process.
+    """
+    pipeline_py = _resolve_card_pipeline_python()
+    if pipeline_py:
+        script_path = os.path.join(_REPO_ROOT, "src", "url_card_service.py")
+        env = os.environ.copy()
+        src_dir = os.path.join(_REPO_ROOT, "src")
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (_REPO_ROOT, src_dir, existing_pp) if p
+        )
+        env["OBSIDIAN_BASE_PATH"] = OBSIDIAN_BASE_PATH
+        cmd = [pipeline_py, script_path, "--url", url, "--chat-id", str(chat_id)]
+        proc = subprocess.run(
+            cmd,
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=175,
+        )
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith(URL_CARD_RESULT_MARKER):
+                payload = json.loads(line[len(URL_CARD_RESULT_MARKER):])
+                return payload
+        stderr_tail = (proc.stderr or "").strip().splitlines()
+        err_msg = stderr_tail[-1] if stderr_tail else f"exit code {proc.returncode}"
+        raise RuntimeError(err_msg)
+
+    from src.url_card_service import generate_and_push_card_for_url
+
+    return generate_and_push_card_for_url(url, chat_id=chat_id)
+
+
+def _lookup_pushed_card_path(card_id: str) -> str | None:
+    """Look up recorded real file_path for card_id from pushed_cards SQLite table."""
+    cid = (card_id or "").strip()
+    if not cid:
+        return None
+    import sqlite3
+
+    for db_path in _get_pushed_cards_db_candidates():
         if not os.path.isfile(db_path):
             continue
         try:
@@ -2471,6 +2629,10 @@ async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
             f"分心 {st_summary['distraction_pct']}% · Top: {top_app}{st_sync_tag}"
         )
     try:
+        lines.append(format_weekly_laap_line(habit_store, screentime_store, now.date(), st_summary=st_summary))
+    except Exception as e:
+        logger.warning(f"Failed to format weekly LAAP line: {e}")
+    try:
         feed_line = FeedSampleStore().format_weekly_summary_line(now.date())
         lines.append(feed_line)
     except Exception as e:
@@ -2592,6 +2754,10 @@ def preview_weekly_summary(
             f"• 屏幕时间：日均 {ScreenTimeStore.fmt_hm(st_summary['avg_daily_minutes'])} · "
             f"分心 {st_summary['distraction_pct']}% · Top: {top_app}"
         )
+    try:
+        lines.append(format_weekly_laap_line(habit_store, screentime_store, now.date(), st_summary=st_summary))
+    except Exception:
+        pass
     try:
         feed_line = FeedSampleStore().format_weekly_summary_line(now.date())
         lines.append(feed_line)

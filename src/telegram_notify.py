@@ -257,6 +257,36 @@ class PushedCardStore:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM pushed_cards").fetchone()
         return int(row["cnt"]) if row else 0
 
+    def find_by_source_url(self, url: str) -> dict[str, Any] | None:
+        """Look up an already pushed (or deferred) card by normalized source URL."""
+        norm_url = normalize_source_url(url)
+        if not norm_url:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT file_path, raw_path, card_id, title, source_url, pushed_at
+                FROM pushed_cards
+                WHERE source_url = ?
+                LIMIT 1
+                """,
+                (norm_url,),
+            ).fetchone()
+            if row:
+                return dict(row)
+            drow = conn.execute(
+                """
+                SELECT file_path, raw_path, card_id, title, source_url, deferred_at AS pushed_at
+                FROM deferred_cards
+                WHERE source_url = ?
+                LIMIT 1
+                """,
+                (norm_url,),
+            ).fetchone()
+            if drow:
+                return dict(drow)
+        return None
+
     def is_pushed(self, file_path: str) -> bool:
         norm = _norm_path(file_path)
         with self._connect() as conn:
@@ -732,6 +762,8 @@ def reset_rate_limiter() -> None:
 
 
 def _should_push_for_source(source: str) -> bool:
+    if source == "user_direct":
+        return True
     if not env_bool("PUSH_NEW_CARD", True):
         return False
     if source == "auto" and not env_bool("PUSH_NEW_CARD_AUTO", False):
@@ -895,10 +927,13 @@ def notify_new_card(
     send_attachment: bool = False,
     source_url: str | None = None,
     now: datetime.datetime | None = None,
+    ignore_quiet_hours: bool = False,
+    bypass_rate_limit: bool = False,
+    chat_id: str | int | None = None,
 ) -> bool:
     """Push a newly created card directly to Telegram (1 summary message; .md sent on '看全文' click).
 
-    - Respects quiet hours (23:00-07:00 Asia/Singapore): defers cards for merged push after 07:00.
+    - Respects quiet hours (23:00-07:00 Asia/Singapore) unless ignore_quiet_hours=True (e.g. user-initiated URL card).
     - Deduplicates by file_path, normalized content_hash, source_url, and 24h body similarity.
     - Guaranteed never to raise exceptions into caller.
     Returns True if pushed, False if skipped/deduped/deferred/disabled/missing/failed.
@@ -938,8 +973,8 @@ def notify_new_card(
                 card_store.mark_duplicate_skipped(file_path, dup_reason, card_id=cid, title=title, now=current)
             return False
 
-        # Quiet hours (23:00-07:00 Asia/Singapore): defer without pushing
-        if is_quiet_hours(current):
+        # Quiet hours (23:00-07:00 Asia/Singapore): defer without pushing unless user-initiated
+        if not ignore_quiet_hours and is_quiet_hours(current):
             card_store.defer_card(
                 file_path,
                 chash,
@@ -953,15 +988,15 @@ def notify_new_card(
             return False
 
         token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-        chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-        if not token or not chat_id:
+        target_chat_id = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+        if not token or not target_chat_id:
             logger.info("Skipping card push: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured.")
             return False
 
-        if not _can_send_single_now():
+        if not bypass_rate_limit and not _can_send_single_now():
             ok = _send_telegram_message(
                 token,
-                chat_id,
+                target_chat_id,
                 f"📚 10 分钟内新卡较多，已折叠通知：《{title}》已入库。",
             )
             if ok:
@@ -971,13 +1006,13 @@ def notify_new_card(
             return ok
 
         text, markup = build_card_push_message(file_path, card_data=card_data)
-        ok = _send_telegram_message(token, chat_id, text, reply_markup=markup)
+        ok = _send_telegram_message(token, target_chat_id, text, reply_markup=markup)
         if ok:
             card_store.mark_pushed(
                 file_path, chash, card_id=cid, title=title, source_url=norm_url, norm_body=norm_body, now=current
             )
             if send_attachment and os.path.exists(file_path):
-                _send_telegram_document(token, chat_id, file_path)
+                _send_telegram_document(token, target_chat_id, file_path)
         return ok
     except Exception as e:
         logger.error(f"Failed to push new card notification for {file_path}: {e}")
