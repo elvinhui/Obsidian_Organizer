@@ -120,15 +120,22 @@ class DouyinRetryQueue:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS douyin_retry_queue (
-                    norm_url  TEXT PRIMARY KEY,
-                    url       TEXT NOT NULL,
-                    raw_text  TEXT NOT NULL DEFAULT '',
-                    chat_id   TEXT NOT NULL DEFAULT '',
-                    queued_at TEXT NOT NULL,
-                    attempts  INTEGER NOT NULL DEFAULT 0
+                    norm_url   TEXT PRIMARY KEY,
+                    url        TEXT NOT NULL,
+                    raw_text   TEXT NOT NULL DEFAULT '',
+                    chat_id    TEXT NOT NULL DEFAULT '',
+                    queued_at  TEXT NOT NULL,
+                    attempts   INTEGER NOT NULL DEFAULT 0,
+                    status     TEXT NOT NULL DEFAULT 'pending',
+                    last_error TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(douyin_retry_queue)").fetchall()}
+            if "status" not in cols:
+                conn.execute("ALTER TABLE douyin_retry_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
+            if "last_error" not in cols:
+                conn.execute("ALTER TABLE douyin_retry_queue ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
 
     def enqueue(self, url: str, raw_text: str = "", chat_id: str | int | None = None) -> bool:
         norm_url = normalize_source_url(url) or (url or "").strip()
@@ -138,12 +145,14 @@ class DouyinRetryQueue:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO douyin_retry_queue (norm_url, url, raw_text, chat_id, queued_at, attempts)
-                VALUES (?, ?, ?, ?, ?, 0)
+                INSERT INTO douyin_retry_queue (norm_url, url, raw_text, chat_id, queued_at, attempts, status, last_error)
+                VALUES (?, ?, ?, ?, ?, 0, 'pending', '')
                 ON CONFLICT(norm_url) DO UPDATE SET
                     url = excluded.url,
                     raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE douyin_retry_queue.raw_text END,
-                    chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE douyin_retry_queue.chat_id END
+                    chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE douyin_retry_queue.chat_id END,
+                    status = 'pending',
+                    last_error = ''
                 """,
                 (norm_url, url, raw_text or "", str(chat_id or ""), now_iso),
             )
@@ -153,9 +162,28 @@ class DouyinRetryQueue:
         ex_norm = normalize_source_url(exclude_url) if exclude_url else ""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT norm_url, url, raw_text, chat_id, queued_at, attempts FROM douyin_retry_queue ORDER BY queued_at ASC"
+                """
+                SELECT norm_url, url, raw_text, chat_id, queued_at, attempts, status, last_error
+                FROM douyin_retry_queue
+                WHERE status = 'pending'
+                ORDER BY queued_at ASC
+                """
             ).fetchall()
         return [dict(r) for r in rows if not ex_norm or r["norm_url"] != ex_norm]
+
+    def mark_failed(self, url: str, error_msg: str = "") -> None:
+        norm_url = normalize_source_url(url) or (url or "").strip()
+        if not norm_url:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE douyin_retry_queue
+                SET status = 'failed', last_error = ?, attempts = attempts + 1
+                WHERE norm_url = ?
+                """,
+                ((error_msg or "")[:300], norm_url),
+            )
 
     def remove(self, url: str) -> None:
         norm_url = normalize_source_url(url) or (url or "").strip()
@@ -478,34 +506,16 @@ def generate_and_push_card_for_url(
         }
 
     retry_queue = DouyinRetryQueue(card_store.db_path)
-    douyin_proxy = get_douyin_proxy() if is_douyin_url(url) else ""
 
-    if is_douyin_url(url) and douyin_proxy:
-        if not check_proxy_reachable(douyin_proxy):
-            retry_queue.enqueue(url, raw_text=raw_text or "", chat_id=chat_id)
-            logger.info(f"Douyin proxy unreachable; queued {url} for later retry.")
-            return {"status": "queued_offline", "url": url}
+    # Douyin links are queued for the local Playwright worker (scripts/douyin_card_local.py).
+    # Never generate placeholder title-only cards on Lightsail.
+    if is_douyin_url(url):
+        retry_queue.enqueue(url, raw_text=raw_text or "", chat_id=chat_id)
+        logger.info(f"Queued Douyin URL for local browser worker: {url}")
+        return {"status": "queued_local", "url": url}
 
-    fallback_reason = ""
-    try:
-        generated = generate_card_for_url(url, skills_dir=skills_dir, proxy=douyin_proxy or None)
-        result_status = "pushed"
-    except Exception as orig_err:
-        if not is_douyin_url(url):
-            raise
-        if douyin_proxy and not check_proxy_reachable(douyin_proxy):
-            retry_queue.enqueue(url, raw_text=raw_text or "", chat_id=chat_id)
-            logger.warning(f"Douyin proxy went offline during extraction; queued {url}.")
-            return {"status": "queued_offline", "url": url}
-        logger.warning(f"Douyin media extraction failed ({orig_err}); generating title-only fallback card.")
-        fallback_reason = str(orig_err).strip() or orig_err.__class__.__name__
-        generated = generate_douyin_fallback_card(
-            url,
-            raw_text=raw_text,
-            skills_dir=skills_dir,
-            error_reason=fallback_reason,
-        )
-        result_status = "pushed_fallback"
+    generated = generate_card_for_url(url, skills_dir=skills_dir, proxy=None)
+    result_status = "pushed"
 
     file_path = generated["file_path"]
     title = generated["title"]
@@ -525,26 +535,11 @@ def generate_and_push_card_for_url(
     if not pushed:
         raise RuntimeError("卡片已生成但 Telegram 推送失败")
 
-    if is_douyin_url(url):
-        retry_queue.remove(url)
-        if retry_queued and douyin_proxy:
-            _retry_queued_douyin_items(
-                card_store=card_store,
-                retry_queue=retry_queue,
-                proxy=douyin_proxy,
-                exclude_url=url,
-                now=now,
-                skills_dir=skills_dir,
-            )
-
-    res: dict[str, Any] = {
+    return {
         "status": result_status,
         "title": title,
         "file_path": file_path,
     }
-    if fallback_reason:
-        res["reason"] = fallback_reason
-    return res
 
 
 def _main() -> int:
