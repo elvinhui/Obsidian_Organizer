@@ -946,7 +946,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         err_reason = ""
         try:
             card_res = await asyncio.wait_for(
-                asyncio.to_thread(_generate_and_push_url_card, extracted_url, chat_id),
+                asyncio.to_thread(_generate_and_push_url_card, extracted_url, chat_id, text),
                 timeout=180.0,
             )
             status = (card_res or {}).get("status")
@@ -955,6 +955,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await update.message.reply_text(f"这张卡出过了：《{dup_title}》")
                 return
             if status == "pushed":
+                return
+            if status == "pushed_fallback":
+                # Title-only fallback card already pushed; also preserve classification archive best-effort
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(classify_and_save, text),
+                        timeout=60.0,
+                    )
+                except Exception as arch_err:
+                    logger.warning(f"Best-effort classify_and_save after Douyin fallback card failed: {arch_err}")
                 return
             err_reason = str((card_res or {}).get("error") or "未知错误").strip()
         except asyncio.TimeoutError:
@@ -1713,7 +1723,7 @@ def _resolve_card_pipeline_python() -> str | None:
     return None
 
 
-def _generate_and_push_url_card(url: str, chat_id: int | str) -> dict:
+def _generate_and_push_url_card(url: str, chat_id: int | str, raw_text: str = "") -> dict:
     """Run direct URL-to-card generation and immediate Telegram push.
 
     Uses the repo's main venv subprocess when telegram_bot runs in its slim venv
@@ -1729,7 +1739,16 @@ def _generate_and_push_url_card(url: str, chat_id: int | str) -> dict:
             p for p in (_REPO_ROOT, src_dir, existing_pp) if p
         )
         env["OBSIDIAN_BASE_PATH"] = OBSIDIAN_BASE_PATH
-        cmd = [pipeline_py, script_path, "--url", url, "--chat-id", str(chat_id)]
+        cmd = [
+            pipeline_py,
+            script_path,
+            "--url",
+            url,
+            "--chat-id",
+            str(chat_id),
+            "--raw-text",
+            raw_text or "",
+        ]
         proc = subprocess.run(
             cmd,
             cwd=_REPO_ROOT,
@@ -1748,7 +1767,7 @@ def _generate_and_push_url_card(url: str, chat_id: int | str) -> dict:
 
     from src.url_card_service import generate_and_push_card_for_url
 
-    return generate_and_push_card_for_url(url, chat_id=chat_id)
+    return generate_and_push_card_for_url(url, chat_id=chat_id, raw_text=raw_text or None)
 
 
 def _lookup_pushed_card_path(card_id: str) -> str | None:

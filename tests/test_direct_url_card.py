@@ -75,7 +75,10 @@ def test_douyin_share_copy_triggers_direct_card_pipeline(monkeypatch, tmp_path):
     monkeypatch.setattr(
         tb,
         "_generate_and_push_url_card",
-        lambda url, cid: (pipeline_calls.append((url, cid)) or {"status": "pushed", "title": "反拖延启动法", "file_path": "/tmp/a.md"}),
+        lambda url, cid, raw_text="": (
+            pipeline_calls.append((url, cid))
+            or {"status": "pushed", "title": "反拖延启动法", "file_path": "/tmp/a.md"}
+        ),
     )
 
     douyin_msg = "4.82 复制打开抖音，看看【某某的作品】如何5秒启动不拖延 https://v.douyin.com/iRNBho6u/ 07/14 r@E.oD"
@@ -129,7 +132,9 @@ def test_plain_url_triggers_direct_card_and_pushes_in_quiet_hours(monkeypatch, t
     monkeypatch.setattr(
         tb,
         "_generate_and_push_url_card",
-        lambda url, cid: ucs.generate_and_push_card_for_url(url, store=store, chat_id=cid, now=quiet_time),
+        lambda url, cid, raw_text="": ucs.generate_and_push_card_for_url(
+            url, store=store, chat_id=cid, now=quiet_time, raw_text=raw_text
+        ),
     )
 
     upd = FakeUpdate("https://example.com/deep-work?utm_source=twitter")
@@ -166,7 +171,7 @@ def test_duplicate_url_replies_already_generated_without_regenerating(monkeypatc
 
     gen_called = []
     classify_called = []
-    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid: gen_called.append(url))
+    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid, raw_text="": gen_called.append(url))
     monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_called.append(t))
 
     # Send same URL embedded in Douyin share text (with tracking param)
@@ -188,7 +193,7 @@ def test_generation_failure_replies_reason_and_falls_back_to_classify_and_save(m
 
     classify_calls: list[str] = []
 
-    def fake_fail(url, cid):
+    def fake_fail(url, cid, raw_text=""):
         raise RuntimeError("音频提取失败：视频不可访问")
 
     monkeypatch.setattr(tb, "_generate_and_push_url_card", fake_fail)
@@ -211,7 +216,7 @@ def test_plain_text_without_url_keeps_classify_and_save(monkeypatch, tmp_path):
 
     gen_called = []
     classify_called = []
-    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid: gen_called.append(url))
+    monkeypatch.setattr(tb, "_generate_and_push_url_card", lambda url, cid, raw_text="": gen_called.append(url))
     monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_called.append(t) or "认知提升.md")
 
     upd = FakeUpdate("今天悟到一个复盘原则：先记录事实，再做归因。")
@@ -220,3 +225,71 @@ def test_plain_text_without_url_keeps_classify_and_save(monkeypatch, tmp_path):
     assert gen_called == []
     assert classify_called == ["今天悟到一个复盘原则：先记录事实，再做归因。"]
     assert any("认知提升.md" in r for r in upd.message.replies)
+
+
+def test_douyin_ytdlp_failure_generates_and_pushes_title_only_card_and_archives(monkeypatch, tmp_path):
+    """When Douyin yt-dlp/media extraction fails (e.g. expired cookies), generate & push a title-only
+    card from share copy marked '仅标题，未抓取视频内容' with normal buttons, and also keep classify_and_save."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    skills_dir = tmp_path / "skills"
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_FOR_PYTEST_ONLY")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111222")
+
+    sent_payloads: list[dict] = []
+
+    def fake_send_msg(token, chat_id, text, reply_markup=None):
+        sent_payloads.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+        return True
+
+    def fake_extract_fail(url, skills_dir=None):
+        raise RuntimeError("ERROR: [Douyin] Fresh cookies (not necessarily logged in) are needed")
+
+    monkeypatch.setattr(tn, "_send_telegram_message", fake_send_msg)
+    monkeypatch.setattr(ucs, "generate_card_for_url", fake_extract_fail)
+
+    store = tn.PushedCardStore(db_path)
+    classify_calls: list[str] = []
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_calls.append(t) or "认知提升.md")
+    monkeypatch.setattr(
+        tb,
+        "_generate_and_push_url_card",
+        lambda url, cid, raw_text="": ucs.generate_and_push_card_for_url(
+            url, store=store, chat_id=cid, skills_dir=str(skills_dir), raw_text=raw_text
+        ),
+    )
+
+    douyin_msg = (
+        "4.82 复制打开抖音，看看【认知教练的作品】如何用5秒法则打破拖延 "
+        "#效率 #反拖延 #思维模型 https://v.douyin.com/expiredCookie1/ 07/14 r@E.oD"
+    )
+    upd = FakeUpdate(douyin_msg)
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    # 1. Title-only card was generated on disk with marker, tags, and original URL
+    md_files = list(skills_dir.glob("*.md"))
+    assert len(md_files) == 1
+    card_md = md_files[0].read_text(encoding="utf-8")
+    assert "如何用5秒法则打破拖延" in card_md
+    assert "仅标题，未抓取视频内容" in card_md
+    assert "#效率" in card_md and "#反拖延" in card_md and "#思维模型" in card_md
+    assert "https://v.douyin.com/expiredCookie1/" in card_md
+
+    # 2. Pushed immediately via telegram_notify with marker and normal 3 buttons
+    assert len(sent_payloads) == 1
+    pushed_text = sent_payloads[0]["text"]
+    assert "如何用5秒法则打破拖延" in pushed_text
+    assert "仅标题，未抓取视频内容" in pushed_text
+    assert "#效率" in pushed_text
+    buttons = sent_payloads[0]["reply_markup"]["inline_keyboard"][0]
+    cb_data = [b["callback_data"] for b in buttons]
+    assert any(c.startswith("card:read:") for c in cb_data)
+    assert any(c.startswith("card:full:") for c in cb_data)
+    assert any(c.startswith("card:quiz:") for c in cb_data)
+
+    # 3. Classification archive is also preserved
+    assert classify_calls == [douyin_msg]
+
+    # 4. Subsequent duplicate send of the same URL is caught cleanly
+    assert store.find_by_source_url("https://v.douyin.com/expiredCookie1/") is not None
