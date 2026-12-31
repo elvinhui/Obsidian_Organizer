@@ -69,11 +69,14 @@ def is_douyin_url(url: str) -> bool:
 
 
 def parse_douyin_share_text(raw_text: str | None, url: str) -> dict[str, Any]:
-    """Extract clean title and hashtags from a Douyin share copy string."""
+    """Extract clean title and hashtags from a Douyin share copy string.
+
+    Handles both '#标签' and Douyin's space-separated '# 标签' / full-width '＃标签' formats.
+    """
     text = (raw_text or "").strip()
 
-    # Extract hashtags (#标签) preserving order and deduplicating
-    raw_tags = re.findall(r"#([\w\u4e00-\u9fff\-]+)", text)
+    # Extract hashtags (#标签, # 标签, ＃标签) preserving order and deduplicating
+    raw_tags = re.findall(r"[#＃]\s*([\w\u4e00-\u9fff\-]+)", text)
     seen_tags: set[str] = set()
     tags: list[str] = []
     for t in raw_tags:
@@ -84,15 +87,15 @@ def parse_douyin_share_text(raw_text: str | None, url: str) -> dict[str, Any]:
 
     # Strip URL, hashtags, and Douyin share boilerplate to recover the title
     cleaned = _URL_RE.sub(" ", text)
-    cleaned = re.sub(r"#[\w\u4e00-\u9fff\-]+", " ", cleaned)
+    cleaned = re.sub(r"[#＃]\s*[\w\u4e00-\u9fff\-]+", " ", cleaned)
     author_bracket = re.search(r"【([^】]+)】", cleaned)
     cleaned = re.sub(r"^\s*\d+(?:\.\d+)?\s*", "", cleaned)
     cleaned = re.sub(r"复制打开抖音[，,\s]*看看", " ", cleaned)
     cleaned = re.sub(r"【[^】]*的作品】", " ", cleaned)
     cleaned = re.sub(r"复制此链接[，,\s]*打开(?:Dou音|抖音)搜索[，,\s]*直接观看视频[！!]?", " ", cleaned)
     cleaned = re.sub(r"长按复制此条消息[，,\s]*打开抖音搜索[，,\s]*查看TA的更多作品[！!]?", " ", cleaned)
-    # Remove short Douyin share tokens like "yGi:/", "07/14", "r@E.oD", "n@d.nQ"
-    cleaned = re.sub(r"(?:^|\s)[A-Za-z0-9]{1,4}[:/@][A-Za-z0-9./:_-]{1,8}(?=\s|$)", " ", cleaned)
+    # Remove short Douyin share tokens like "yGi:/", "FHv:/", "07/14", "I@I.IV", ":4pm", "r@E.oD"
+    cleaned = re.sub(r"(?:^|\s)[A-Za-z0-9]{0,4}[:/@][A-Za-z0-9./:_-]{1,8}(?=\s|$)", " ", cleaned)
     cleaned = re.sub(r"(?:^|\s)\d{1,2}/\d{1,2}(?=\s|$)", " ", cleaned)
     cleaned = " ".join(cleaned.split()).strip(" ，。、：:！!？?-|")
 
@@ -121,7 +124,10 @@ def generate_douyin_fallback_card(
     skills_dir: str | None = None,
     error_reason: str = "",
 ) -> dict[str, Any]:
-    """Generate a title-only fallback card from Douyin share copy when video extraction fails."""
+    """Generate a title-only fallback card from Douyin share copy when video extraction fails.
+
+    Never writes raw error text onto the card surface.
+    """
     try:
         from src.config import SKILLS_DIR
     except ImportError:
@@ -139,7 +145,6 @@ def generate_douyin_fallback_card(
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     tags_yaml = "\n  - ".join(md_tags)
     tags_display = " ".join(tags) if tags else "无"
-    reason_note = f"（失败原因：{error_reason[:120]}）" if error_reason else ""
 
     md_lines = [
         "---",
@@ -152,7 +157,7 @@ def generate_douyin_fallback_card(
         "",
         f"# {title}",
         "",
-        f"> ⚠️ **仅标题，未抓取视频内容**{reason_note}",
+        "> ⚠️ **仅标题，未抓取视频内容**",
         "",
         "## 📌 分享文案信息",
         f"- **标题**：{title}",

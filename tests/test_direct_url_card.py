@@ -261,27 +261,32 @@ def test_douyin_ytdlp_failure_generates_and_pushes_title_only_card_and_archives(
     )
 
     douyin_msg = (
-        "4.82 复制打开抖音，看看【认知教练的作品】如何用5秒法则打破拖延 "
-        "#效率 #反拖延 #思维模型 https://v.douyin.com/expiredCookie1/ 07/14 r@E.oD"
+        "0.28 I@I.IV 02/24 :4pm FHv:/ 财商第一课：理财/投资/摆脱金钱焦虑指南。 "
+        "# 搞钱 # 认知提升 # 女性成长 # girlstalk https://v.douyin.com/expiredCookie1/ "
+        "复制此链接，打开Dou音搜索，直接观看视频！"
     )
     upd = FakeUpdate(douyin_msg)
     asyncio.run(tb.handle_text(upd, FakeContext()))
 
-    # 1. Title-only card was generated on disk with marker, tags, and original URL
+    # 1. Title-only card was generated on disk with clean title, parsed '# 标签', original URL, and NO raw error text
     md_files = list(skills_dir.glob("*.md"))
     assert len(md_files) == 1
     card_md = md_files[0].read_text(encoding="utf-8")
-    assert "如何用5秒法则打破拖延" in card_md
+    assert "# 财商第一课：理财/投资/摆脱金钱焦虑指南" in card_md
+    assert ":4pm" not in card_md.splitlines()[9]
     assert "仅标题，未抓取视频内容" in card_md
-    assert "#效率" in card_md and "#反拖延" in card_md and "#思维模型" in card_md
+    assert "Fresh cookies" not in card_md
+    assert "失败原因" not in card_md
+    assert "#搞钱" in card_md and "#认知提升" in card_md and "#女性成长" in card_md and "#girlstalk" in card_md
     assert "https://v.douyin.com/expiredCookie1/" in card_md
 
-    # 2. Pushed immediately via telegram_notify with marker and normal 3 buttons
+    # 2. Pushed immediately via telegram_notify with marker and normal 3 buttons (no raw error text)
     assert len(sent_payloads) == 1
     pushed_text = sent_payloads[0]["text"]
-    assert "如何用5秒法则打破拖延" in pushed_text
+    assert "财商第一课：理财/投资/摆脱金钱焦虑指南" in pushed_text
     assert "仅标题，未抓取视频内容" in pushed_text
-    assert "#效率" in pushed_text
+    assert "Fresh cookies" not in pushed_text
+    assert "#搞钱" in pushed_text and "#认知提升" in pushed_text
     buttons = sent_payloads[0]["reply_markup"]["inline_keyboard"][0]
     cb_data = [b["callback_data"] for b in buttons]
     assert any(c.startswith("card:read:") for c in cb_data)
