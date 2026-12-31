@@ -111,7 +111,7 @@ def test_plain_url_triggers_direct_card_and_pushes_in_quiet_hours(monkeypatch, t
     monkeypatch.setattr(
         ucs,
         "generate_card_for_url",
-        lambda url, skills_dir=None: {
+        lambda url, skills_dir=None, proxy=None: {
             "file_path": str(card_file),
             "title": "深度工作法",
             "card_data": {
@@ -243,7 +243,7 @@ def test_douyin_ytdlp_failure_generates_and_pushes_title_only_card_and_archives(
         sent_payloads.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
         return True
 
-    def fake_extract_fail(url, skills_dir=None):
+    def fake_extract_fail(url, skills_dir=None, proxy=None):
         raise RuntimeError("ERROR: [Douyin] Fresh cookies (not necessarily logged in) are needed")
 
     monkeypatch.setattr(tn, "_send_telegram_message", fake_send_msg)
@@ -298,3 +298,100 @@ def test_douyin_ytdlp_failure_generates_and_pushes_title_only_card_and_archives(
 
     # 4. Subsequent duplicate send of the same URL is caught cleanly
     assert store.find_by_source_url("https://v.douyin.com/expiredCookie1/") is not None
+
+
+def test_douyin_proxy_offline_queues_and_does_not_generate_title_only_card(monkeypatch, tmp_path):
+    """When DOUYIN_PROXY is set and unreachable, reply 'X7d 不在线，已排队', enqueue URL, and do NOT create title-only card."""
+    _setup_authorized(monkeypatch)
+    db_path = str(tmp_path / "aura_memory.db")
+    skills_dir = tmp_path / "skills"
+    monkeypatch.setenv("PUSHED_CARDS_DB_PATH", db_path)
+    monkeypatch.setenv("DOUYIN_PROXY", "socks5://100.107.134.116:1080")
+
+    monkeypatch.setattr(ucs, "check_proxy_reachable", lambda proxy, timeout=3.0: False)
+    gen_called = []
+    classify_called = []
+    monkeypatch.setattr(ucs, "generate_card_for_url", lambda url, skills_dir=None, proxy=None: gen_called.append(url))
+    monkeypatch.setattr(tb, "classify_and_save", lambda t: classify_called.append(t))
+
+    store = tn.PushedCardStore(db_path)
+    monkeypatch.setattr(
+        tb,
+        "_generate_and_push_url_card",
+        lambda url, cid, raw_text="": ucs.generate_and_push_card_for_url(
+            url, store=store, chat_id=cid, skills_dir=str(skills_dir), raw_text=raw_text
+        ),
+    )
+
+    msg = "复制打开抖音 https://v.douyin.com/offlineTest1/"
+    upd = FakeUpdate(msg)
+    asyncio.run(tb.handle_text(upd, FakeContext()))
+
+    assert gen_called == []
+    assert classify_called == []
+    assert not skills_dir.exists() or list(skills_dir.glob("*.md")) == []
+    assert any("X7d 不在线，已排队" in r for r in upd.message.replies)
+
+    queue = ucs.DouyinRetryQueue(db_path)
+    pending = queue.list_pending()
+    assert len(pending) == 1
+    assert pending[0]["url"] == "https://v.douyin.com/offlineTest1/"
+
+
+def test_douyin_proxy_online_retries_queued_items_and_non_douyin_skips_proxy(monkeypatch, tmp_path):
+    """When DOUYIN_PROXY is online, next Douyin link uses proxy and retries queued items; non-Douyin never uses proxy."""
+    db_path = str(tmp_path / "aura_memory.db")
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("DOUYIN_PROXY", "socks5://100.107.134.116:1080")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN_FOR_PYTEST_ONLY")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111222")
+
+    store = tn.PushedCardStore(db_path)
+    queue = ucs.DouyinRetryQueue(db_path)
+    queue.enqueue("https://v.douyin.com/queuedOld1/", raw_text="旧任务", chat_id="111222")
+
+    monkeypatch.setattr(ucs, "check_proxy_reachable", lambda proxy, timeout=3.0: True)
+    sent: list[str] = []
+    monkeypatch.setattr(tn, "_send_telegram_message", lambda tok, cid, text, reply_markup=None: (sent.append(text) or True))
+
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_gen(url, skills_dir=None, proxy=None):
+        calls.append((url, proxy))
+        idx = len(calls)
+        fp = tmp_path / f"card_{idx}.md"
+        fp.write_text(f"# 卡片{idx}\n\n独立正文内容用于通过相似度检查编号{idx}，确保不会冲突。\n", encoding="utf-8")
+        return {
+            "file_path": str(fp),
+            "title": f"卡片{idx}",
+            "card_data": {"title": f"卡片{idx}", "core_concepts": f"核心概念{idx}"},
+            "source_url": url,
+        }
+
+    monkeypatch.setattr(ucs, "generate_card_for_url", fake_gen)
+
+    # 1. Douyin link: uses DOUYIN_PROXY and drains queuedOld1
+    res_dy = ucs.generate_and_push_card_for_url(
+        "https://v.douyin.com/newOnline2/",
+        store=store,
+        chat_id="111222",
+        skills_dir=str(skills_dir),
+    )
+    assert res_dy["status"] == "pushed"
+    assert calls == [
+        ("https://v.douyin.com/newOnline2/", "socks5://100.107.134.116:1080"),
+        ("https://v.douyin.com/queuedOld1/", "socks5://100.107.134.116:1080"),
+    ]
+    assert queue.list_pending() == []
+    assert len(sent) == 2
+
+    # 2. Non-Douyin link: proxy MUST be None
+    res_web = ucs.generate_and_push_card_for_url(
+        "https://example.com/article-no-proxy",
+        store=store,
+        chat_id="111222",
+        skills_dir=str(skills_dir),
+    )
+    assert res_web["status"] == "pushed"
+    assert calls[-1] == ("https://example.com/article-no-proxy", None)

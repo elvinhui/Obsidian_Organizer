@@ -320,15 +320,22 @@ class MediaExtractor:
         os.makedirs(self.output_dir, exist_ok=True)
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), retry=retry_if_exception(_should_retry_download))
-    def download_audio(self, url: str) -> str:
+    def download_audio(self, url: str, proxy: Optional[str] = None) -> str:
         """
-        下载并提取音频。对于抖音视频，优先使用 Playwright 真实浏览器无损嗅探音频流（无需 Cookie 零风控），
-        其他平台使用 yt-dlp 下载。
+        下载并提取音频。对于抖音视频：
+        - 若配置了 DOUYIN_PROXY（或传入 proxy），直接通过代理走 yt-dlp 下载，绕过机房 IP 风控；
+        - 否则优先使用 Playwright 真实浏览器无损嗅探音频流，失败后回退 yt-dlp。
+        非抖音平台不走 DOUYIN_PROXY。
         """
         logger.info(f"Starting audio extraction for URL: {url}")
 
-        # 1. 抖音直连嗅探：绕过 ArgusSecurityPlugin 和 Cookie 拦截
-        if "douyin.com" in url or "v.douyin.com" in url:
+        is_douyin = "douyin.com" in url.lower() or "v.douyin.com" in url.lower()
+        effective_proxy = ""
+        if is_douyin:
+            effective_proxy = (proxy if proxy is not None else (os.getenv("DOUYIN_PROXY") or "")).strip()
+
+        # 1. 抖音无代理时尝试 Playwright 直连嗅探；配置了 DOUYIN_PROXY 时直接走代理 yt-dlp
+        if is_douyin and not effective_proxy:
             try:
                 playwright_audio = extract_douyin_audio_playwright(url, self.output_dir)
                 if playwright_audio:
@@ -336,11 +343,14 @@ class MediaExtractor:
             except Exception as e:
                 logger.warning(f"Playwright Douyin direct extraction failed, falling back to yt-dlp: {e}")
 
-        # 2. 预处理重定向 (抖音短链接处理可以在这里扩展)
+        # 2. 预处理重定向 (抖音短链接处理)
         if "v.douyin.com" in url:
             import requests
             try:
-                resp = requests.head(url, allow_redirects=True, timeout=10)
+                req_kwargs = {"allow_redirects": True, "timeout": 10}
+                if effective_proxy:
+                    req_kwargs["proxies"] = {"http": effective_proxy, "https": effective_proxy}
+                resp = requests.head(url, **req_kwargs)
                 url = resp.url
                 logger.info(f"Resolved Douyin short link to: {url}")
             except Exception as e:
@@ -362,7 +372,11 @@ class MediaExtractor:
             'quiet': False,
             'no_warnings': True,
         }
-        
+
+        if effective_proxy:
+            ydl_opts['proxy'] = effective_proxy
+            logger.info("Using DOUYIN_PROXY for Douyin yt-dlp extraction.")
+
         if cookies_path and os.path.exists(cookies_path):
             ydl_opts['cookiefile'] = cookies_path
 

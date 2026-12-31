@@ -13,7 +13,10 @@ import json
 import logging
 import os
 import re
+import socket
+import sqlite3
 import sys
+import urllib.parse
 from typing import Any
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -66,6 +69,110 @@ def is_video_url(url: str) -> bool:
 def is_douyin_url(url: str) -> bool:
     lower = (url or "").lower()
     return "douyin.com" in lower or "v.douyin.com" in lower
+
+
+def get_douyin_proxy() -> str:
+    """Read DOUYIN_PROXY from environment (never hardcoded)."""
+    return (os.getenv("DOUYIN_PROXY") or "").strip()
+
+
+def check_proxy_reachable(proxy_url: str, timeout: float = 3.0) -> bool:
+    """Check whether a configured proxy (socks5/http) is reachable via TCP (+ SOCKS5 greeting)."""
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname
+        port = parsed.port or (1080 if parsed.scheme.startswith("socks") else 8080)
+        if not host:
+            return False
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            if parsed.scheme.startswith("socks5"):
+                # SOCKS5 greeting: version=5, 2 methods (no-auth=0x00, user/pass=0x02)
+                sock.sendall(b"\x05\x02\x00\x02")
+                resp = sock.recv(2)
+                return len(resp) == 2 and resp[0] == 5
+            return True
+    except Exception as e:
+        logger.warning(f"Proxy reachability check failed: {e}")
+        return False
+
+
+class DouyinRetryQueue:
+    """Lightweight SQLite retry queue for Douyin links received while X7d proxy is offline."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS douyin_retry_queue (
+                    norm_url  TEXT PRIMARY KEY,
+                    url       TEXT NOT NULL,
+                    raw_text  TEXT NOT NULL DEFAULT '',
+                    chat_id   TEXT NOT NULL DEFAULT '',
+                    queued_at TEXT NOT NULL,
+                    attempts  INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+
+    def enqueue(self, url: str, raw_text: str = "", chat_id: str | int | None = None) -> bool:
+        norm_url = normalize_source_url(url) or (url or "").strip()
+        if not norm_url:
+            return False
+        now_iso = datetime.datetime.now().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO douyin_retry_queue (norm_url, url, raw_text, chat_id, queued_at, attempts)
+                VALUES (?, ?, ?, ?, ?, 0)
+                ON CONFLICT(norm_url) DO UPDATE SET
+                    url = excluded.url,
+                    raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE douyin_retry_queue.raw_text END,
+                    chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE douyin_retry_queue.chat_id END
+                """,
+                (norm_url, url, raw_text or "", str(chat_id or ""), now_iso),
+            )
+        return True
+
+    def list_pending(self, exclude_url: str | None = None) -> list[dict[str, Any]]:
+        ex_norm = normalize_source_url(exclude_url) if exclude_url else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT norm_url, url, raw_text, chat_id, queued_at, attempts FROM douyin_retry_queue ORDER BY queued_at ASC"
+            ).fetchall()
+        return [dict(r) for r in rows if not ex_norm or r["norm_url"] != ex_norm]
+
+    def remove(self, url: str) -> None:
+        norm_url = normalize_source_url(url) or (url or "").strip()
+        if not norm_url:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM douyin_retry_queue WHERE norm_url = ?", (norm_url,))
+
+    def increment_attempt(self, url: str) -> None:
+        norm_url = normalize_source_url(url) or (url or "").strip()
+        if not norm_url:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE douyin_retry_queue SET attempts = attempts + 1 WHERE norm_url = ?",
+                (norm_url,),
+            )
 
 
 def parse_douyin_share_text(raw_text: str | None, url: str) -> dict[str, Any]:
@@ -208,6 +315,7 @@ def generate_card_for_url(
     url: str,
     *,
     skills_dir: str | None = None,
+    proxy: str | None = None,
 ) -> dict[str, Any]:
     """Generate and persist a markdown knowledge card for a URL using existing pipelines.
 
@@ -224,7 +332,8 @@ def generate_card_for_url(
         engine = JuicerEngine()
         audio_path: str | None = None
         try:
-            audio_path = extractor.download_audio(url)
+            douyin_proxy = proxy if is_douyin_url(url) else None
+            audio_path = extractor.download_audio(url, proxy=douyin_proxy)
             data = engine.juice_audio(audio_path)
             md_content = engine.render_obsidian_card(data, url)
             title = str(data.get("title") or "Untitled").strip() or "Untitled"
@@ -279,6 +388,54 @@ def generate_card_for_url(
     }
 
 
+def _retry_queued_douyin_items(
+    *,
+    card_store: PushedCardStore,
+    retry_queue: DouyinRetryQueue,
+    proxy: str,
+    exclude_url: str,
+    now: datetime.datetime | None = None,
+    skills_dir: str | None = None,
+) -> dict[str, int]:
+    """Best-effort retry of previously queued Douyin URLs once X7d proxy is online."""
+    stats = {"retried": 0, "succeeded": 0, "skipped_dup": 0, "failed": 0}
+    pending = retry_queue.list_pending(exclude_url=exclude_url)
+    for item in pending:
+        if proxy and not check_proxy_reachable(proxy):
+            break
+        q_url = item["url"]
+        q_chat = item["chat_id"] or None
+        stats["retried"] += 1
+        if card_store.find_by_source_url(q_url):
+            retry_queue.remove(q_url)
+            stats["skipped_dup"] += 1
+            continue
+        try:
+            generated = generate_card_for_url(q_url, skills_dir=skills_dir, proxy=proxy)
+            pushed = notify_new_card(
+                generated["file_path"],
+                card_data=generated.get("card_data"),
+                source="user_direct",
+                store=card_store,
+                source_url=q_url,
+                now=now,
+                ignore_quiet_hours=True,
+                bypass_rate_limit=True,
+                chat_id=q_chat,
+            )
+            if pushed:
+                retry_queue.remove(q_url)
+                stats["succeeded"] += 1
+            else:
+                retry_queue.increment_attempt(q_url)
+                stats["failed"] += 1
+        except Exception as e:
+            logger.warning(f"Queued Douyin retry failed for {q_url}: {e}")
+            retry_queue.increment_attempt(q_url)
+            stats["failed"] += 1
+    return stats
+
+
 def generate_and_push_card_for_url(
     url: str,
     *,
@@ -287,15 +444,21 @@ def generate_and_push_card_for_url(
     now: datetime.datetime | None = None,
     skills_dir: str | None = None,
     raw_text: str | None = None,
+    retry_queued: bool = True,
 ) -> dict[str, Any]:
     """Check URL dedup, generate card via existing pipeline, and push immediately via telegram_notify.
 
-    For Douyin URLs, if video/audio extraction fails (e.g. expired cookies), falls back to
-    generating and pushing a title-only card from the user's share copy (marked
-    '仅标题，未抓取视频内容') with the normal interactive buttons.
+    For Douyin URLs:
+    - If DOUYIN_PROXY is configured and unreachable, enqueues the URL and returns
+      {"status": "queued_offline"} WITHOUT generating a title-only card.
+    - If DOUYIN_PROXY is reachable, processes the URL via proxy and also retries any
+      previously queued Douyin items.
+    - If extraction fails for non-proxy reasons, falls back to a title-only card marked
+      '仅标题，未抓取视频内容' with the normal interactive buttons.
 
     Returns one of:
       - {"status": "duplicate", "title": str, "file_path": str}
+      - {"status": "queued_offline", "url": str}
       - {"status": "pushed", "title": str, "file_path": str}
       - {"status": "pushed_fallback", "title": str, "file_path": str, "reason": str}
     Raises RuntimeError/Exception on generation or push failure.
@@ -314,13 +477,26 @@ def generate_and_push_card_for_url(
             "file_path": existing.get("raw_path") or existing.get("file_path") or "",
         }
 
+    retry_queue = DouyinRetryQueue(card_store.db_path)
+    douyin_proxy = get_douyin_proxy() if is_douyin_url(url) else ""
+
+    if is_douyin_url(url) and douyin_proxy:
+        if not check_proxy_reachable(douyin_proxy):
+            retry_queue.enqueue(url, raw_text=raw_text or "", chat_id=chat_id)
+            logger.info(f"Douyin proxy unreachable; queued {url} for later retry.")
+            return {"status": "queued_offline", "url": url}
+
     fallback_reason = ""
     try:
-        generated = generate_card_for_url(url, skills_dir=skills_dir)
+        generated = generate_card_for_url(url, skills_dir=skills_dir, proxy=douyin_proxy or None)
         result_status = "pushed"
     except Exception as orig_err:
         if not is_douyin_url(url):
             raise
+        if douyin_proxy and not check_proxy_reachable(douyin_proxy):
+            retry_queue.enqueue(url, raw_text=raw_text or "", chat_id=chat_id)
+            logger.warning(f"Douyin proxy went offline during extraction; queued {url}.")
+            return {"status": "queued_offline", "url": url}
         logger.warning(f"Douyin media extraction failed ({orig_err}); generating title-only fallback card.")
         fallback_reason = str(orig_err).strip() or orig_err.__class__.__name__
         generated = generate_douyin_fallback_card(
@@ -348,6 +524,18 @@ def generate_and_push_card_for_url(
     )
     if not pushed:
         raise RuntimeError("卡片已生成但 Telegram 推送失败")
+
+    if is_douyin_url(url):
+        retry_queue.remove(url)
+        if retry_queued and douyin_proxy:
+            _retry_queued_douyin_items(
+                card_store=card_store,
+                retry_queue=retry_queue,
+                proxy=douyin_proxy,
+                exclude_url=url,
+                now=now,
+                skills_dir=skills_dir,
+            )
 
     res: dict[str, Any] = {
         "status": result_status,

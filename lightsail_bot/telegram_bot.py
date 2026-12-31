@@ -954,6 +954,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 dup_title = (card_res.get("title") or "").strip() or "已有卡片"
                 await update.message.reply_text(f"这张卡出过了：《{dup_title}》")
                 return
+            if status == "queued_offline":
+                await update.message.reply_text("X7d 不在线，已排队")
+                return
             if status == "pushed":
                 return
             if status == "pushed_fallback":
